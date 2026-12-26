@@ -1,0 +1,213 @@
+name: Sync Upstream Stable Tag
+
+on:
+  schedule:
+    - cron: "17 */12 * * *"
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: "Optional upstream tag or commit SHA to rebase onto (defaults to latest v0.1.* stable tag)"
+        required: false
+        type: string
+      dry_run:
+        description: "Rebase and run gates without pushing main or creating a release tag"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    name: Rebase & Verify Against Upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository (sparse, skipping .repos)
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git remote add upstream "https://github.com/pingdotgg/t3code.git"
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git fetch --filter=blob:none origin main --tags
+          git checkout -B main origin/main
+
+      - name: Resolve target upstream tag
+        id: target
+        shell: bash
+        env:
+          TARGET_REF_INPUT: ${{ inputs.target_ref }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TARGET_REF_INPUT" ]]; then
+            target_ref="$TARGET_REF_INPUT"
+          else
+            target_ref="$(
+              git ls-remote --tags --refs upstream 'refs/tags/v0.1.*' \
+                | awk '{print $2}' \
+                | sed 's|^refs/tags/||' \
+                | grep -Ev '-(nightly|preview)\.' \
+                | sort -V \
+                | tail -n 1
+            )"
+          fi
+          if [[ -z "$target_ref" ]]; then
+            echo "::error::Could not resolve a target upstream tag."
+            exit 1
+          fi
+          git fetch --filter=blob:none --depth=200 upstream "$target_ref"
+          target_sha="$(git rev-parse FETCH_HEAD^{commit})"
+          echo "target_ref=$target_ref" >> "$GITHUB_OUTPUT"
+          echo "target_sha=$target_sha" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$target_sha" HEAD 2>/dev/null; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with $target_ref ($target_sha)."
+          else
+            echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+            echo "New upstream target: $target_ref ($target_sha)."
+          fi
+
+      - name: Rebase fork commits onto upstream target
+        id: rebase
+        if: steps.target.outputs.up_to_date != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rebase "${{ steps.target.outputs.target_sha }}"; then
+            echo "rebased=true" >> "$GITHUB_OUTPUT"
+          else
+            git rebase --abort || true
+            echo "rebased=false" >> "$GITHUB_OUTPUT"
+            echo "conflict_stage=rebase" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Setup Node.js and pnpm
+        if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26.15.1"
+
+      - name: Enable pnpm
+        if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare pnpm@12.26.0 --activate
+
+      - name: Install dependencies
+        if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true'
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Privacy and hygiene gate
+        if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only "${{ steps.target.outputs.target_sha }}..HEAD" -- ':!pnpm-lock.yaml')"
+          if [[ -n "$changed" ]]; then
+            if echo "$changed" | xargs -r grep -Eni '([A-Za-z]:\\Users\\|PRIVATE-TOKEN:[[:space:]]*[A-Za-z0-9_-]{16,})'; then
+              echo "::error::Hygiene gate detected a local path or credential pattern in fork diff."
+              exit 1
+            fi
+          fi
+
+      - name: Run check and targeted test gates
+        if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm run check
+          pnpm exec vp test run --config vite.config.ts \
+            packages/source-control-gongfeng/test/GongfengPullRequestProvider.test.ts \
+            apps/server/src/pullRequest/reviewKitStatus.test.ts \
+            apps/server/src/pullRequest/http.test.ts \
+            apps/server/src/project/ProjectService.linkedWorktree.test.ts \
+            apps/server/src/cli/thread.worktreePath.test.ts \
+            apps/web/src/reactCompilerCoverage.test.ts
+
+      - name: Push rebased main and create release tag
+        if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true' && inputs.dry_run != true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream_tag="${{ steps.target.outputs.target_ref }}"
+          base_ver="${upstream_tag#v}"
+          if [[ ! "$base_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            base_ver="$(node -p 'require("./apps/desktop/package.json").version.split("-")[0]')"
+          fi
+          prefix="v${base_ver}-nipcat."
+          latest_seq="$(
+            git tag -l "${prefix}*" \
+              | sed "s|^${prefix}||" \
+              | grep -E '^[0-9]+$' \
+              | sort -n \
+              | tail -n 1 || true
+          )"
+          next_seq="$(( ${latest_seq:-0} + 1 ))"
+          release_tag="${prefix}${next_seq}"
+
+          git push --force-with-lease origin HEAD:refs/heads/main
+          git checkout --detach HEAD
+          git tag -a "$release_tag" -m "Release ${release_tag} (rebased on ${upstream_tag})"
+          git push origin "refs/tags/${release_tag}"
+          gh workflow run nipcat-release.yml \
+            --ref main \
+            -f "version=${release_tag#v}" \
+            -f "ref=${release_tag}"
+          echo "Published ${release_tag} and dispatched nipcat-release.yml."
+
+      - name: Open conflict issue on sync failure
+        if: failure() && steps.target.outputs.up_to_date != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const targetRef = "${{ steps.target.outputs.target_ref }}";
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const title = `Upstream sync conflict: ${targetRef}`;
+            const existing = await github.rest.issues.listForRepo({
+              ...context.repo,
+              state: "open",
+              labels: "upstream-sync-conflict",
+              per_page: 20,
+            });
+            const body = [
+              `Automated upstream rebase onto \`${targetRef}\` failed verification or encountered conflicts.`,
+              ``,
+              `- Workflow run: ${runUrl}`,
+              `- Branch \`main\` was left untouched.`,
+            ].join("\n");
+            const matched = existing.data.find((issue) => issue.title === title);
+            if (matched) {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: matched.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                ...context.repo,
+                title,
+                body,
+                labels: ["upstream-sync-conflict"],
+              });
+            }
