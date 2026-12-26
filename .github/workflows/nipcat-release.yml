@@ -64,14 +64,14 @@ jobs:
       matrix:
         include:
           - label: Windows x64 NSIS
-            runner: windows-latest
+            runner: ubuntu-latest
             platform: win
             target: nsis
             arch: x64
             rust_target: x86_64-pc-windows-msvc
             artifact_name: desktop-win-x64
           - label: macOS arm64 DMG
-            runner: macos-latest
+            runner: macos-14
             platform: mac
             target: dmg
             arch: arm64
@@ -118,13 +118,29 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
+      - name: Install cargo-xwin for Windows cross-compilation
+        if: matrix.platform == 'win'
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-xwin@0.23.1
+
+      - name: Ensure LLVM/LLD toolchain for cargo-xwin
+        if: matrix.platform == 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v lld-link >/dev/null 2>&1 || ! command -v clang-cl >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld llvm
+          fi
+
       - name: Align package versions
         shell: bash
         run: node scripts/update-release-package-versions.ts "${{ needs.prepare.outputs.version }}"
 
       - name: Build resource monitor
         shell: bash
-        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust_target }}"
+        run: cargo ${{ matrix.platform == 'win' && 'xwin build' || 'build' }} --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust_target }}"
 
       - name: Build desktop installer artifact (unsigned)
         shell: bash
