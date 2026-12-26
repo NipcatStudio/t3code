@@ -71,7 +71,7 @@ jobs:
             rust_target: x86_64-pc-windows-msvc
             artifact_name: desktop-win-x64
           - label: macOS arm64 DMG
-            runner: macos-14
+            runner: macos-26
             platform: mac
             target: dmg
             arch: arm64
