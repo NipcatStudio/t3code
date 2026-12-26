@@ -44,7 +44,7 @@ import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverride
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
-import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
+import { makeIsWorktreeContainer, parseGitfileTarget } from "./worktreeContainer.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import {
   discoverFolders,
@@ -342,6 +342,51 @@ export const make = Effect.gen(function* () {
     return yield* new ProjectInvalidError({
       projectId,
       detail: `${workspaceRoot} holds a repository's worktrees but is not a checkout itself. Add one of its worktrees as the project instead.`,
+    });
+  });
+
+  const rejectLinkedWorktreeOfActiveProject = Effect.fn(
+    "ProjectService.rejectLinkedWorktreeOfActiveProject",
+  )(function* (projectId: ProjectId, workspaceRoot: string) {
+    if ((yield* HostProcess.Environment).T3_ALLOW_LINKED_WORKTREE_PROJECT === "1") return;
+    const gitfile = yield* fileSystem.readFileString(path.join(workspaceRoot, ".git")).pipe(
+      Effect.map(parseGitfileTarget),
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (gitfile === undefined) return;
+    const gitDir = path.resolve(workspaceRoot, gitfile);
+    const commondir = yield* fileSystem.readFileString(path.join(gitDir, "commondir")).pipe(
+      Effect.map((text) => text.trim()),
+      Effect.orElseSucceed(() => ""),
+    );
+    const commonDir =
+      commondir.length > 0
+        ? path.resolve(gitDir, commondir)
+        : path.basename(path.dirname(gitDir)).toLowerCase() === "worktrees"
+          ? path.dirname(path.dirname(gitDir))
+          : null;
+    if (commonDir === null || path.basename(commonDir).toLowerCase() !== ".git") return;
+    const mainRepoRoot = path.dirname(commonDir);
+    const realMainRoot = yield* fileSystem
+      .realPath(mainRepoRoot)
+      .pipe(Effect.orElseSucceed(() => mainRepoRoot));
+    const parent =
+      Option.getOrUndefined(
+        yield* projects
+          .findActiveByWorkspaceRoot(mainRepoRoot)
+          .pipe(Effect.orElseSucceed(Option.none)),
+      ) ??
+      (realMainRoot !== mainRepoRoot
+        ? Option.getOrUndefined(
+            yield* projects
+              .findActiveByWorkspaceRoot(realMainRoot)
+              .pipe(Effect.orElseSucceed(Option.none)),
+          )
+        : undefined);
+    if (parent === undefined || parent.projectId === projectId) return;
+    return yield* new ProjectInvalidError({
+      projectId,
+      detail: `${workspaceRoot} is a linked git worktree of active project ${parent.projectId} (${parent.workspaceRoot}). Start a thread on project ${parent.projectId} with --worktree-path "${workspaceRoot}" instead, or set T3_ALLOW_LINKED_WORKTREE_PROJECT=1 to override.`,
     });
   });
   // A folder may be missing from disk: it shows as missing until it is restored or removed.
@@ -653,6 +698,7 @@ export const make = Effect.gen(function* () {
         createIfMissing: input.createWorkspaceRootIfMissing ?? false,
       });
       yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
+      yield* rejectLinkedWorktreeOfActiveProject(input.projectId, workspaceRoot);
       const trackedFolders = yield* normalizeTrackedFolders(
         input.projectId,
         workspaceRoot,
@@ -747,6 +793,7 @@ export const make = Effect.gen(function* () {
             });
       if (workspaceRoot !== previousRoot) {
         yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
+        yield* rejectLinkedWorktreeOfActiveProject(input.projectId, workspaceRoot);
         // Before the root: a move that stops halfway is still recognised by its old root and finished.
         if (input.moveThreadFolders === true) {
           yield* moveThreadFolders(input.projectId, previousRoot, workspaceRoot);

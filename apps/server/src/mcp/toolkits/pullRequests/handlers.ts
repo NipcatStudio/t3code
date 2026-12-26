@@ -45,6 +45,7 @@ import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as PullRequestSyncReactor from "../../../orchestration-v2/PullRequestSyncReactor.ts";
 import { PULL_REQUEST_ENDED_CLOSING } from "../../../orchestration-v2/pullRequestWatch.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import * as RepositoryIdentityResolver from "../../../project/RepositoryIdentityResolver.ts";
 import * as PullRequestWatchService from "../../../pullRequest/PullRequestWatchService.ts";
 import {
   namesPullRequest,
@@ -660,25 +661,55 @@ const make = Effect.gen(function* () {
         : yield* pullRequests
             .addressedProject(callerThread.projectId)
             .pipe(Effect.mapError((cause) => new PullRequestListFailedError({ cause })));
+    const repoIdentities = yield* Effect.serviceOption(
+      RepositoryIdentityResolver.RepositoryIdentityResolver,
+    );
+    const findProject = (target: { readonly host: string; readonly repository: string }) => {
+      const direct = projectForPullRequest(known, target, callerProject);
+      if (direct !== undefined || Option.isNone(repoIdentities)) return Effect.succeed(direct);
+      const ordered = callerProject
+        ? [callerProject, ...known.filter((p) => p.id !== callerProject.id)]
+        : known;
+      return Effect.forEach(ordered, (project) =>
+        Effect.forEach(project.trackedFolders ?? [], (folder) =>
+          repoIdentities.value.resolve(folder.path).pipe(
+            Effect.orElseSucceed(() => null),
+            Effect.map((identity) =>
+              identity !== null &&
+              projectForPullRequest(
+                [{ ...project, repositoryIdentity: identity }],
+                target,
+                undefined,
+              ) !== undefined
+                ? project
+                : undefined,
+            ),
+          ),
+        ).pipe(Effect.map((matches) => matches.find((match) => match !== undefined))),
+      ).pipe(Effect.map((matches) => matches.find((match) => match !== undefined)));
+    };
     // A pull request named by host and repository builds its URL through the project that holds
     // it, which need not be the caller's.
     const urlProject = (input: PullRequestTargetInput) =>
       input.url === undefined && input.host !== undefined && input.repository !== undefined
-        ? (projectForPullRequest(
-            known,
-            { host: input.host, repository: input.repository },
-            callerProject,
-          ) ?? callerProject)
-        : callerProject;
+        ? findProject({ host: input.host, repository: input.repository }).pipe(
+            Effect.map((found) => found ?? callerProject),
+          )
+        : Effect.succeed(callerProject);
     return yield* Effect.forEach(targets, (input) =>
-      resolveTarget(input, urlProject(input)).pipe(
-        Effect.map((target) => ({
-          input,
-          target,
-          project: projectForPullRequest(known, target, callerProject),
-          callerProject,
-          failure: null,
-        })),
+      urlProject(input).pipe(
+        Effect.flatMap((base) => resolveTarget(input, base)),
+        Effect.flatMap((target) =>
+          findProject(target).pipe(
+            Effect.map((project) => ({
+              input,
+              target,
+              project,
+              callerProject,
+              failure: null,
+            })),
+          ),
+        ),
         Effect.catch((error) =>
           Effect.succeed({
             input,

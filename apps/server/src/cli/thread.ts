@@ -987,6 +987,7 @@ const launchTitle = (title: Option.Option<string>, message: string) =>
 const launchWorkspaceStrategy = Effect.fnUntraced(function* (input: {
   readonly local: boolean;
   readonly worktree: Option.Option<string>;
+  readonly worktreePath: Option.Option<string>;
   readonly branch: Option.Option<string>;
 }) {
   if (input.local) {
@@ -995,7 +996,24 @@ const launchWorkspaceStrategy = Effect.fnUntraced(function* (input: {
         detail: "--local can't be combined with --worktree or --branch.",
       });
     }
+    if (Option.isSome(input.worktreePath)) {
+      return yield* new ThreadUsageError({
+        detail: "--local can't be combined with --worktree-path.",
+      });
+    }
     return { type: "root" as const };
+  }
+  if (Option.isSome(input.worktreePath)) {
+    if (Option.isSome(input.worktree)) {
+      return yield* new ThreadUsageError({
+        detail: "--worktree-path can't be combined with --worktree.",
+      });
+    }
+    return {
+      type: "existing_worktree" as const,
+      worktreePath: input.worktreePath.value,
+      ...Option.match(input.branch, { onNone: () => ({}), onSome: (branch) => ({ branch }) }),
+    };
   }
   if (Option.isNone(input.worktree)) {
     if (Option.isSome(input.branch)) {
@@ -1175,6 +1193,10 @@ const threadStartCommand = Command.make("start", {
     Flag.withDescription(
       "Run in a new git worktree based on this branch, tag, or commit, instead of the project folder.",
     ),
+    Flag.optional,
+  ),
+  worktreePath: Flag.String("worktree-path").pipe(
+    Flag.withDescription("Run in an existing linked git worktree directory under this project."),
     Flag.optional,
   ),
   branch: Flag.String("branch").pipe(
