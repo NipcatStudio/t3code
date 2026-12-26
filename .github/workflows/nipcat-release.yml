@@ -233,7 +233,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-upload
-          find release-out -maxdepth 2 -type f \( -name "*.dmg" -o -name "*.blockmap" -o -name "latest*.yml" \) -exec cp {} release-upload/ \;
+          find release-out -maxdepth 2 -type f \( -name "*.dmg" -o -name "*.zip" -o -name "*.blockmap" -o -name "latest*.yml" \) -exec cp {} release-upload/ \;
           ls -la release-upload
 
       - name: Upload macOS installer artifact
@@ -314,7 +314,8 @@ jobs:
           fi
           win_line="${WIN_STATUS:-$WIN_RESULT}"
           mac_line="${MAC_STATUS:-$MAC_RESULT}"
-          notes="$(printf 'T3 Code %s — upstream T3 Code v0.1.18 with native Tencent Gongfeng (API v3) forge provider, single-project linked-worktree guardrail & --worktree-path CLI support, tracked-folder PR routing, and cross-machine zero-CORS Review Kit auto-reveal.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG: %s\n' "$RELEASE_VERSION" "$win_line" "$mac_line")"
+          base_ver="${RELEASE_VERSION%%-*}"
+          notes="$(printf 'T3 Code %s — upstream T3 Code v%s with native Tencent Gongfeng (API v3) forge provider, single-project linked-worktree guardrail & --worktree-path CLI support, tracked-folder PR routing, and cross-machine zero-CORS Review Kit auto-reveal.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG/ZIP: %s\n' "$RELEASE_VERSION" "$base_ver" "$win_line" "$mac_line")"
           if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist-release/* -R "$GITHUB_REPOSITORY" --clobber
           else
