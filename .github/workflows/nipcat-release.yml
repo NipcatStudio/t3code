@@ -56,28 +56,109 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
-  build_desktop:
-    name: Build ${{ matrix.label }}
+  build_win:
+    name: Build Windows x64 NSIS
     needs: [prepare]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Windows x64 NSIS
-            runner: ubuntu-latest
-            platform: win
-            target: nsis
-            arch: x64
-            rust_target: x86_64-pc-windows-msvc
-            artifact_name: desktop-win-x64
-          - label: macOS arm64 DMG
-            runner: macos-26
-            platform: mac
-            target: dmg
-            arch: arm64
-            rust_target: aarch64-apple-darwin
-            artifact_name: desktop-mac-arm64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository (sparse, skipping .repos)
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ needs.prepare.outputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git fetch --filter=blob:none --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+
+      - name: Load public T3 Connect env from .env.example
+        shell: bash
+        run: |
+          set -euo pipefail
+          for key in \
+            T3CODE_CLERK_PUBLISHABLE_KEY \
+            T3CODE_CLERK_JWT_TEMPLATE \
+            T3CODE_CLERK_CLI_OAUTH_CLIENT_ID \
+            T3CODE_RELAY_URL; do
+            line="$(grep -E "^${key}=" .env.example | head -n 1 || true)"
+            if [[ -n "$line" ]]; then
+              echo "$line" >> "$GITHUB_ENV"
+            fi
+          done
+
+      - name: Install Linux build & Windows cross-compile system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libsecret-1-dev \
+            pkg-config \
+            build-essential \
+            clang \
+            lld \
+            llvm
+
+      - name: Setup Vite+ and workspace dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install cargo-xwin for Windows cross-compilation
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-xwin@0.23.1
+
+      - name: Align package versions
+        shell: bash
+        run: node scripts/update-release-package-versions.ts "${{ needs.prepare.outputs.version }}"
+
+      - name: Build resource monitor (Windows x64)
+        shell: bash
+        run: cargo xwin build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Build Windows x64 NSIS installer artifact (unsigned)
+        shell: bash
+        env:
+          T3CODE_DESKTOP_PLATFORM: win
+          T3CODE_DESKTOP_TARGET: nsis
+          T3CODE_DESKTOP_ARCH: x64
+          T3CODE_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+          T3CODE_DESKTOP_OUTPUT_DIR: release-out
+          T3CODE_DESKTOP_VERBOSE: "true"
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+        run: |
+          set -euo pipefail
+          vp run dist:desktop:artifact
+
+      - name: Collect installer files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-upload
+          find release-out -maxdepth 2 -type f \( -name "*.exe" -o -name "*.blockmap" -o -name "latest*.yml" \) -exec cp {} release-upload/ \;
+          ls -la release-upload
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-win-x64
+          path: release-upload/*
+          if-no-files-found: error
+
+  build_mac:
+    name: Build macOS arm64 DMG
+    needs: [prepare]
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Checkout repository (sparse, skipping .repos)
@@ -116,45 +197,28 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
-
-      - name: Install cargo-xwin for Windows cross-compilation
-        if: matrix.platform == 'win'
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
-        with:
-          tool: cargo-xwin@0.23.1
-
-      - name: Ensure LLVM/LLD toolchain for cargo-xwin
-        if: matrix.platform == 'win'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v lld-link >/dev/null 2>&1 || ! command -v clang-cl >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq clang lld llvm
-          fi
+          targets: aarch64-apple-darwin
 
       - name: Align package versions
         shell: bash
         run: node scripts/update-release-package-versions.ts "${{ needs.prepare.outputs.version }}"
 
-      - name: Build resource monitor
+      - name: Build resource monitor (macOS arm64)
         shell: bash
-        run: cargo ${{ matrix.platform == 'win' && 'xwin build' || 'build' }} --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust_target }}"
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
 
-      - name: Build desktop installer artifact (unsigned)
+      - name: Build macOS arm64 DMG installer artifact (unsigned)
         shell: bash
         env:
-          T3CODE_DESKTOP_PLATFORM: ${{ matrix.platform }}
-          T3CODE_DESKTOP_TARGET: ${{ matrix.target }}
-          T3CODE_DESKTOP_ARCH: ${{ matrix.arch }}
+          T3CODE_DESKTOP_PLATFORM: mac
+          T3CODE_DESKTOP_TARGET: dmg
+          T3CODE_DESKTOP_ARCH: arm64
           T3CODE_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
           T3CODE_DESKTOP_OUTPUT_DIR: release-out
           T3CODE_DESKTOP_VERBOSE: "true"
           T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
         run: |
           set -euo pipefail
-          if [[ "$RUNNER_OS" == Windows ]]; then PATH="$(cygpath -S):$PATH"; fi
           vp run dist:desktop:artifact
 
       - name: Collect installer files
@@ -162,29 +226,32 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-upload
-          find release-out -maxdepth 2 -type f \( -name "*.exe" -o -name "*.dmg" -o -name "*.blockmap" -o -name "latest*.yml" \) -exec cp {} release-upload/ \;
+          find release-out -maxdepth 2 -type f \( -name "*.dmg" -o -name "*.blockmap" -o -name "latest*.yml" \) -exec cp {} release-upload/ \;
           ls -la release-upload
 
-      - name: Upload installer artifact
+      - name: Upload macOS installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
+          name: desktop-mac-arm64
           path: release-upload/*
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    needs: [prepare, build_desktop]
+    needs: [prepare, build_win, build_mac]
+    if: always() && needs.prepare.result == 'success' && (needs.build_win.result == 'success' || needs.build_mac.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Download Windows artifact
+        if: needs.build_win.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: desktop-win-x64
           path: dist-release
 
       - name: Download macOS artifact
+        if: needs.build_mac.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: desktop-mac-arm64
@@ -195,7 +262,13 @@ jobs:
         run: |
           set -euo pipefail
           cd dist-release
-          sha256sum * > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(*)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "::error::No release artifacts downloaded."
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
@@ -204,17 +277,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          WIN_RESULT: ${{ needs.build_win.result }}
+          MAC_RESULT: ${{ needs.build_mac.result }}
         run: |
           set -euo pipefail
           extra_flags=()
           if [[ "$RELEASE_VERSION" =~ -(nightly|preview|rc)($|[.-]) ]]; then
             extra_flags+=(--prerelease)
           fi
+          notes="$(printf 'Automated Nipcat desktop release (%s) with native Tencent Gongfeng v3 forge support and Review Kit auto-reveal.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG: %s\n' "$RELEASE_VERSION" "$WIN_RESULT" "$MAC_RESULT")"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist-release/* --clobber
           else
             gh release create "$RELEASE_TAG" dist-release/* \
               --title "T3 Code ${RELEASE_VERSION}" \
-              --notes "Automated Nipcat desktop release (${RELEASE_VERSION}) with native Tencent Gongfeng v3 forge support and Review Kit auto-reveal." \
+              --notes "$notes" \
               "${extra_flags[@]}"
           fi
