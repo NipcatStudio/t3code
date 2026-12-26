@@ -5,6 +5,7 @@ import { sourceControlClients } from "@t3tools/client-runtime/source-control-cli
 import { T, useMessages } from "gt-react";
 import { EyeIcon, SearchIcon, type LucideIcon } from "lucide-react";
 import { PullRequestChangeBreakdownStat } from "./PullRequestChangeBreakdownStat";
+import { ReviewKitPullRequestBadge } from "./ReviewKitAutoReveal";
 import { PullRequestStackPopover } from "./PullRequestStackPopover";
 import {
   PullRequestSpeedActions,
@@ -269,6 +270,7 @@ function PullRequestRowImpl({
           }
           status={
             <>
+              <ReviewKitPullRequestBadge environmentId={entry.environmentId} url={entry.url} />
               {entry.stack ? (
                 <PullRequestStackPopover
                   environmentId={entry.environmentId}

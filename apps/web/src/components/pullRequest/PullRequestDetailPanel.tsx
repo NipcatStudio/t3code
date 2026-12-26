@@ -93,6 +93,7 @@ import {
   sourceControlClients,
 } from "@t3tools/client-runtime/source-control-clients";
 import { PullRequestThreadLinks } from "./PullRequestThreadLinks";
+import { ReviewKitDetailAction } from "./ReviewKitAutoReveal";
 import { vcsEnvironment } from "~/state/vcs";
 import { RelativeTime } from "~/components/RelativeTime";
 import { useUiStateStore } from "~/uiStateStore";
@@ -1830,6 +1831,13 @@ export function PullRequestDetailPanel({
           {detail ? (
             <>
               {detail.visibility === "private" ? <PullRequestPrivateBadge /> : null}
+              <ReviewKitDetailAction
+                environmentId={environmentId}
+                reference={reference}
+                url={detail.url}
+                number={detail.number}
+                threadRef={threadRef}
+              />
               {context === "page" ? (
                 <PullRequestThreadLinks
                   display="count"

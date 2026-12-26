@@ -74,6 +74,7 @@ import {
   DpopFailureReason,
   AuthSessionId,
   ForwardCompatibleOptional,
+  NonNegativeInt,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
@@ -808,20 +809,52 @@ class EnvironmentProjectsHttpApi extends HttpApiGroup.make("projects")
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 
-class EnvironmentPullRequestsHttpApi extends HttpApiGroup.make("pullRequests").add(
-  HttpApiEndpoint.post("diff", "/api/pull-requests/diff", {
-    headers: OptionalBearerHeaders,
-    payload: PullRequestDiffInput,
-    success: PullRequestDiffResult,
-    error: [
-      PullRequestUnavailableError,
-      PullRequestOperationError,
-      EnvironmentAuthInvalidError,
-      EnvironmentScopeRequiredError,
-      EnvironmentInternalError,
-    ],
-  }).middleware(EnvironmentAuthenticatedAuth),
-) {}
+export const PullRequestReviewKitItem = Schema.Struct({
+  hasMetadata: Schema.Boolean,
+  round: Schema.optional(NonNegativeInt),
+  findings: Schema.optional(NonNegativeInt),
+  blocking: Schema.optional(NonNegativeInt),
+  openAsks: Schema.optional(NonNegativeInt),
+});
+export type PullRequestReviewKitItem = typeof PullRequestReviewKitItem.Type;
+
+export const PullRequestReviewKitRequest = Schema.Struct({
+  urls: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(2048))).check(
+    Schema.isMaxLength(50),
+  ),
+});
+export type PullRequestReviewKitRequest = typeof PullRequestReviewKitRequest.Type;
+
+export const PullRequestReviewKitResponse = Schema.Struct({
+  available: Schema.Boolean,
+  lensEmbedBaseUrl: Schema.NullOr(TrimmedNonEmptyString),
+  items: Schema.Record(Schema.String, PullRequestReviewKitItem),
+});
+export type PullRequestReviewKitResponse = typeof PullRequestReviewKitResponse.Type;
+
+class EnvironmentPullRequestsHttpApi extends HttpApiGroup.make("pullRequests")
+  .add(
+    HttpApiEndpoint.post("diff", "/api/pull-requests/diff", {
+      headers: OptionalBearerHeaders,
+      payload: PullRequestDiffInput,
+      success: PullRequestDiffResult,
+      error: [
+        PullRequestUnavailableError,
+        PullRequestOperationError,
+        EnvironmentAuthInvalidError,
+        EnvironmentScopeRequiredError,
+        EnvironmentInternalError,
+      ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("reviewKit", "/api/pull-requests/review-kit", {
+      headers: OptionalBearerHeaders,
+      payload: PullRequestReviewKitRequest,
+      success: PullRequestReviewKitResponse,
+      error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
 
 /** A page the thread's browser can show: only http(s), never a scheme that launches an app. */
 export const EnvironmentPreviewOpenUrl = TrimmedNonEmptyString.check(

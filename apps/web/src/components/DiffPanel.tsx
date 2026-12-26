@@ -63,6 +63,7 @@ import { isTestChangedFile } from "@t3tools/shared/changedFileKind";
 import { workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import { ChatMarkdownAssetImage } from "./chat/ChatMarkdownMedia";
+import { ReviewKitDiffHeaderEntry } from "./pullRequest/ReviewKitAutoReveal";
 import { workspaceAssetResource } from "./files/filePreviewMode";
 import { useHideTestFiles } from "./diffs/useHideTestFiles";
 import { useRenderedAppearance } from "../hooks/useTheme";
@@ -1817,6 +1818,7 @@ export default function DiffPanel({
             />
           </span>
         ) : null}
+        <ReviewKitDiffHeaderEntry threadRef={threadRef} visible={visible} />
         {canRefreshGitDiff && (
           <SharedTooltipTrigger
             render={
