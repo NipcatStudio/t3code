@@ -286,10 +286,11 @@ jobs:
             extra_flags+=(--prerelease)
           fi
           notes="$(printf 'Automated Nipcat desktop release (%s) with native Tencent Gongfeng v3 forge support and Review Kit auto-reveal.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG: %s\n' "$RELEASE_VERSION" "$WIN_RESULT" "$MAC_RESULT")"
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist-release/* --clobber
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist-release/* -R "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$RELEASE_TAG" dist-release/* \
+              -R "$GITHUB_REPOSITORY" \
               --title "T3 Code ${RELEASE_VERSION}" \
               --notes "$notes" \
               "${extra_flags[@]}"
