@@ -14,12 +14,17 @@ on:
         description: "Git ref to build (defaults to triggering ref)"
         required: false
         type: string
+      publish_from_run_id:
+        description: "Optional existing workflow run ID to publish artifacts from without rebuilding"
+        required: false
+        type: string
 
 concurrency:
   group: nipcat-release-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
@@ -59,6 +64,7 @@ jobs:
   build_win:
     name: Build Windows x64 NSIS
     needs: [prepare]
+    if: inputs.publish_from_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -158,6 +164,7 @@ jobs:
   build_mac:
     name: Build macOS arm64 DMG
     needs: [prepare]
+    if: inputs.publish_from_run_id == ''
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -239,19 +246,39 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, build_win, build_mac]
-    if: always() && needs.prepare.result == 'success' && (needs.build_win.result == 'success' || needs.build_mac.result == 'success')
+    if: always() && needs.prepare.result == 'success' && (inputs.publish_from_run_id != '' || needs.build_win.result == 'success' || needs.build_mac.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Download artifacts from existing run
+        if: inputs.publish_from_run_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.publish_from_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          if gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n desktop-win-x64 -D dist-release; then
+            echo "WIN_STATUS=ready" >> "$GITHUB_ENV"
+          else
+            echo "WIN_STATUS=pending" >> "$GITHUB_ENV"
+          fi
+          if gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n desktop-mac-arm64 -D dist-release; then
+            echo "MAC_STATUS=ready" >> "$GITHUB_ENV"
+          else
+            echo "MAC_STATUS=pending (GitHub hosted macOS arm64 queue capacity)" >> "$GITHUB_ENV"
+          fi
+
       - name: Download Windows artifact
-        if: needs.build_win.result == 'success'
+        if: inputs.publish_from_run_id == '' && needs.build_win.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: desktop-win-x64
           path: dist-release
 
       - name: Download macOS artifact
-        if: needs.build_mac.result == 'success'
+        if: inputs.publish_from_run_id == '' && needs.build_mac.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: desktop-mac-arm64
@@ -285,7 +312,9 @@ jobs:
           if [[ "$RELEASE_VERSION" =~ -(nightly|preview|rc)($|[.-]) ]]; then
             extra_flags+=(--prerelease)
           fi
-          notes="$(printf 'Automated Nipcat desktop release (%s) with native Tencent Gongfeng v3 forge support and Review Kit auto-reveal.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG: %s\n' "$RELEASE_VERSION" "$WIN_RESULT" "$MAC_RESULT")"
+          win_line="${WIN_STATUS:-$WIN_RESULT}"
+          mac_line="${MAC_STATUS:-$MAC_RESULT}"
+          notes="$(printf 'T3 Code %s — upstream T3 Code v0.1.18 with native Tencent Gongfeng (API v3) forge provider, single-project linked-worktree guardrail & --worktree-path CLI support, tracked-folder PR routing, and cross-machine zero-CORS Review Kit auto-reveal.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG: %s\n' "$RELEASE_VERSION" "$win_line" "$mac_line")"
           if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist-release/* -R "$GITHUB_REPOSITORY" --clobber
           else
