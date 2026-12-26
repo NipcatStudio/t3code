@@ -30,7 +30,7 @@ const CHANGE_REQUEST_PATH =
 
 /** Matches plain `/group/project/merge_requests/123` without `/-/`, which GitLab does not use. */
 const PLAIN_CHANGE_REQUEST_PATH =
-  /^\/(?!groups\/)([^/]+(?:\/[^/]+)+?)\/merge_requests\/(\d+)(?:\/|$)/u;
+  /^\/(?!groups\/)([^/]+(?:\/(?!-(?:\/|$))[^/]+)+)\/merge_requests\/(\d+)(?:\/|$)/u;
 
 const COMMIT_PATH = /^\/(?!groups\/)([^/]+(?:\/[^/]+)+?)(?:\/-)?\/commit\/([0-9a-f]+)\/?$/iu;
 const ISSUE_PATH = /^\/(?!groups\/)([^/]+(?:\/[^/]+)+?)(?:\/-)?\/issues\/(\d+)(?:\/|$)/u;
@@ -86,6 +86,9 @@ export function parseGongfengChangeRequestUrl(url: URL) {
   }
   // On self-hosted non-GitLab domains, claim `/merge_requests/:iid` without `/-/`,
   // leaving `/-/merge_requests/:iid` to GitLab unless the host is a known Gongfeng domain.
+  if (url.pathname.includes("/-/merge_requests/")) {
+    return null;
+  }
   return parseChangeRequestPath(url, PLAIN_CHANGE_REQUEST_PATH);
 }
 

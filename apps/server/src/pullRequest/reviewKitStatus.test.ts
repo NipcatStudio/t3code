@@ -54,7 +54,7 @@ describe("reviewKitStatus", () => {
     assert.isNull(validateReviewLensBaseUrl("https://user:pass@lens.example.com"));
   });
 
-  it("extracts L1 envelope metadata directly from comment bodies", () => {
+  it("extracts L1 envelope metadata directly from comment bodies (HTML + fenced)", () => {
     const parsed = scanReviewKitMetadataFromBodies([
       "plain comment",
       '<!-- nipcat-review-kit:v1 kind="sticky" round="2" findings="3" blocking="1" openAsks="2" -->\n### Summary',
@@ -66,6 +66,14 @@ describe("reviewKitStatus", () => {
       blocking: 1,
       openAsks: 2,
     });
+    const base64Envelope = scanReviewKitMetadataFromBodies([
+      "<!-- nipcat:v1:eyJraW5kIjoic3RpY2t5In0= -->\nSummary",
+    ]);
+    assert.deepStrictEqual(base64Envelope, { hasMetadata: true });
+    const fencedEnvelope = scanReviewKitMetadataFromBodies([
+      "~~~nipcat-v1\nkind: finding\n~~~\nBody",
+    ]);
+    assert.deepStrictEqual(fencedEnvelope, { hasMetadata: true });
     assert.isNull(scanReviewKitMetadataFromBodies(["just a normal review comment"]));
   });
 
@@ -82,7 +90,7 @@ describe("reviewKitStatus", () => {
         items: {},
       });
       const hitsAfterFirst = mock.hits.length;
-      assert.strictEqual(hitsAfterFirst, 3); // 8766 -> 8780 -> 8765
+      assert.strictEqual(hitsAfterFirst, 2); // 8766 -> 8780 (platform-lens only)
 
       // Second call within 20s negative TTL makes 0 network requests
       const second = yield* probe.query([
@@ -93,10 +101,38 @@ describe("reviewKitStatus", () => {
     }).pipe(Effect.provide(mock.layer), Effect.provideService(HostProcess.Environment, {}));
   });
 
+  it.effect("rejects 200 OK HTML SPA false positives and non-platform-lens health payloads", () => {
+    const mrUrl = "https://git.code.tencent.com/example-org/example-repo/merge_requests/4";
+    const mock = makeMockHttpLayer((url) => {
+      if (url.origin === "http://127.0.0.1:8766" && url.pathname === "/api/lens/health") {
+        return new Response("<!doctype html><html><body>SPA fallback</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (url.origin === "http://127.0.0.1:8780" && url.pathname === "/api/lens/health") {
+        return new Response(JSON.stringify({ ok: true, mode: "other-service" }), { status: 200 });
+      }
+      return null;
+    });
+
+    return Effect.gen(function* () {
+      const probe = yield* makeReviewKitStatusProbe();
+      const result = yield* probe.query([mrUrl]);
+      assert.deepStrictEqual(result, {
+        available: false,
+        lensEmbedBaseUrl: null,
+        items: {},
+      });
+    }).pipe(Effect.provide(mock.layer), Effect.provideService(HostProcess.Environment, {}));
+  });
+
   it.effect(
-    "falls back across 8766 -> 8780, distinguishes metadata vs plain PR, caches 60s, and caps at 50 URLs",
+    "falls back across 8766 -> 8780, handles historyRounds & answered asks, caches 60s, and caps at 50 URLs",
     () => {
       const withMetaUrl = "https://git.code.tencent.com/example-org/example-repo/merge_requests/4";
+      const postPushHistoryUrl =
+        "https://git.code.tencent.com/example-org/example-repo/merge_requests/7";
       const plainUrl = "https://git.code.tencent.com/example-org/example-repo/merge_requests/9";
       const mock = makeMockHttpLayer((url) => {
         if (url.origin === "http://127.0.0.1:8766") return null;
@@ -109,29 +145,62 @@ describe("reviewKitStatus", () => {
             return new Response(
               JSON.stringify({
                 ok: true,
-                sticky: { round: 2 },
+                sticky: { id: 10, author: "bot", actor: "reviewer" },
+                guide: { customized: true },
                 findings: [
                   { id: "f1", severity: "high" },
                   { id: "f2", severity: "low" },
                 ],
                 asks: [
                   { id: "a1", status: "open" },
-                  { id: "a2", status: "resolved" },
+                  { id: "a2", status: "answered" },
+                  { id: "a3", status: "resolved" },
+                ],
+                historyRounds: [{ round: 1, headSha: "abc" }],
+              }),
+              { status: 200 },
+            );
+          }
+          if (mr === postPushHistoryUrl) {
+            // After author pushes a fix commit, top-level sticky/findings/asks are empty while historyRounds holds round 1 & 2.
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                sticky: null,
+                guide: { customized: false },
+                findings: [],
+                asks: [],
+                historyRounds: [
+                  { round: 1, headSha: "aaa" },
+                  { round: 2, headSha: "bbb" },
                 ],
               }),
               { status: 200 },
             );
           }
-          return new Response(JSON.stringify({ ok: true, sticky: null, findings: [], asks: [] }), {
-            status: 200,
-          });
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              sticky: null,
+              guide: { customized: false },
+              findings: [],
+              asks: [],
+              historyRounds: [],
+            }),
+            { status: 200 },
+          );
         }
         return new Response("not found", { status: 404 });
       });
 
       return Effect.gen(function* () {
         const probe = yield* makeReviewKitStatusProbe();
-        const result = yield* probe.query([withMetaUrl, plainUrl, "javascript:alert(1)"]);
+        const result = yield* probe.query([
+          withMetaUrl,
+          postPushHistoryUrl,
+          plainUrl,
+          "javascript:alert(1)",
+        ]);
         assert.isTrue(result.available);
         assert.strictEqual(result.lensEmbedBaseUrl, "http://127.0.0.1:8780");
         assert.deepStrictEqual(result.items[withMetaUrl], {
@@ -141,12 +210,16 @@ describe("reviewKitStatus", () => {
           blocking: 1,
           openAsks: 1,
         });
+        assert.deepStrictEqual(result.items[postPushHistoryUrl], {
+          hasMetadata: true,
+          round: 2,
+        });
         assert.deepStrictEqual(result.items[plainUrl], { hasMetadata: false });
         assert.isUndefined(result.items["javascript:alert(1)"]);
 
         // Cached repeat query sends 0 new HTTP requests
         const hitsBeforeRepeat = mock.hits.length;
-        const repeated = yield* probe.query([withMetaUrl, plainUrl]);
+        const repeated = yield* probe.query([withMetaUrl, postPushHistoryUrl, plainUrl]);
         assert.deepStrictEqual(repeated.items[withMetaUrl], result.items[withMetaUrl]);
         assert.strictEqual(mock.hits.length, hitsBeforeRepeat);
 
@@ -162,51 +235,24 @@ describe("reviewKitStatus", () => {
     },
   );
 
-  it.effect(
-    "falls back to port 8765 hub /api/health + /api/sessions and rejects invalid NIPCAT_REVIEW_LENS_URL",
-    () => {
-      const matchedUrl = "https://git.code.tencent.com/example-org/example-repo/merge_requests/12";
-      const mock = makeMockHttpLayer((url) => {
-        if (url.origin === "http://127.0.0.1:8765" && url.pathname === "/api/health") {
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
-        }
-        if (url.origin === "http://127.0.0.1:8765" && url.pathname === "/api/sessions") {
-          return new Response(JSON.stringify({ sessions: [{ mrUrl: matchedUrl }] }), {
-            status: 200,
-          });
-        }
-        return null;
-      });
+  it.effect("blocks untrusted SSRF NIPCAT_REVIEW_LENS_URL without network calls", () => {
+    const matchedUrl = "https://git.code.tencent.com/example-org/example-repo/merge_requests/12";
+    const mock = makeMockHttpLayer(() => null);
 
-      return Effect.gen(function* () {
-        const hubProbe = yield* makeReviewKitStatusProbe();
-        const hubResult = yield* hubProbe.query([
-          matchedUrl,
-          "https://git.code.tencent.com/example-org/example-repo/merge_requests/99",
-        ]);
-        assert.isTrue(hubResult.available);
-        assert.strictEqual(hubResult.lensEmbedBaseUrl, "http://127.0.0.1:8765");
-        assert.isTrue(hubResult.items[matchedUrl]?.hasMetadata);
-        assert.isFalse(
-          hubResult.items["https://git.code.tencent.com/example-org/example-repo/merge_requests/99"]
-            ?.hasMetadata,
-        );
-
-        // SSRF / untrusted env override is blocked without making any network request
-        const hitsBeforeSsrf = mock.hits.length;
-        const ssrfProbe = yield* makeReviewKitStatusProbe().pipe(
-          Effect.provideService(HostProcess.Environment, {
-            NIPCAT_REVIEW_LENS_URL: "http://169.254.169.254:80",
-          }),
-        );
-        const ssrfResult = yield* ssrfProbe.query([matchedUrl]).pipe(
-          Effect.provideService(HostProcess.Environment, {
-            NIPCAT_REVIEW_LENS_URL: "http://169.254.169.254:80",
-          }),
-        );
-        assert.isFalse(ssrfResult.available);
-        assert.strictEqual(mock.hits.length, hitsBeforeSsrf);
-      }).pipe(Effect.provide(mock.layer), Effect.provideService(HostProcess.Environment, {}));
-    },
-  );
+    return Effect.gen(function* () {
+      const hitsBeforeSsrf = mock.hits.length;
+      const ssrfProbe = yield* makeReviewKitStatusProbe().pipe(
+        Effect.provideService(HostProcess.Environment, {
+          NIPCAT_REVIEW_LENS_URL: "http://169.254.169.254:80",
+        }),
+      );
+      const ssrfResult = yield* ssrfProbe.query([matchedUrl]).pipe(
+        Effect.provideService(HostProcess.Environment, {
+          NIPCAT_REVIEW_LENS_URL: "http://169.254.169.254:80",
+        }),
+      );
+      assert.isFalse(ssrfResult.available);
+      assert.strictEqual(mock.hits.length, hitsBeforeSsrf);
+    }).pipe(Effect.provide(mock.layer), Effect.provideService(HostProcess.Environment, {}));
+  });
 });

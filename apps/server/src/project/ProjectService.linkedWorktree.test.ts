@@ -137,3 +137,35 @@ it.effect(
       }).pipe(Effect.provide(makeLayer())),
     ),
 );
+
+it.effect(
+  "allows creating a project from a linked worktree when its main repo project is archived",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { mainRepo, linkedWt } = yield* setupMainAndLinkedWorktree;
+        const service = yield* ProjectService.ProjectService;
+        const mainId = ProjectId.make("project-main-archived");
+
+        yield* service.create({
+          commandId: CommandId.make("cmd:create-main-to-archive"),
+          projectId: mainId,
+          title: "Main Repo Archived",
+          workspaceRoot: mainRepo,
+        });
+        yield* service.update({
+          commandId: CommandId.make("cmd:archive-main"),
+          projectId: mainId,
+          archived: true,
+        });
+
+        const created = yield* service.create({
+          commandId: CommandId.make("cmd:create-wt-after-archive"),
+          projectId: ProjectId.make("project-wt-after-archive"),
+          title: "Worktree After Archive",
+          workspaceRoot: linkedWt,
+        });
+        assert.strictEqual(created.id, "project-wt-after-archive");
+      }).pipe(Effect.provide(makeLayer())),
+    ),
+);

@@ -180,13 +180,18 @@ describe("Gongfeng definition URL & host parsing", () => {
     assert.strictEqual(woa?.host, "git.woa.com");
     assert.strictEqual(woa?.number, 7);
 
-    // Must not steal GitLab's `/-/merge_requests/` URLs.
+    // Must not steal GitLab's `/-/merge_requests/` URLs (including self-hosted non-gitlab domains).
     assert.isNull(
       parseGongfengChangeRequestUrl(new URL("https://gitlab.com/group/repo/-/merge_requests/5")),
     );
     assert.isNull(
       parseGongfengChangeRequestUrl(
         new URL("https://gitlab.example.com/group/repo/-/merge_requests/5"),
+      ),
+    );
+    assert.isNull(
+      parseGongfengChangeRequestUrl(
+        new URL("https://salsa.debian.org/debian/dpkg/-/merge_requests/42"),
       ),
     );
   });
@@ -636,6 +641,124 @@ describe("GongfengPullRequestProvider & GongfengSourceControlProvider", () => {
           { body: "Inline suggestion", path: "src/app.ts", line: "5", line_type: "new" },
           { body: "> Replying to note #10\n\nThanks!" },
         ]);
+      }).pipe(Effect.provide(server.layer));
+    },
+  );
+
+  it.effect(
+    "preserves exact page cursors without skipping page 2 and scopes forgetChangeRequestReads by host",
+    () => {
+      const requestedPages: Array<string> = [];
+      const resolvedHosts: Array<string> = [];
+      const server = fakeGongfeng((req) => {
+        if (req.path === "/user") {
+          return { body: { id: 101, username: "alice", name: "Alice" } };
+        }
+        if (req.path === "/projects/example-org%2Fexample-repo/merge_requests") {
+          const page = req.query.get("page") ?? "1";
+          requestedPages.push(page);
+          if (page === "1") {
+            return {
+              headers: { "x-next-page": "2", "x-total-pages": "3" },
+              body: [
+                { ...sampleMr, id: 90001, iid: 1, title: "MR 1" },
+                { ...sampleMr, id: 90002, iid: 2, title: "MR 2" },
+              ],
+            };
+          }
+          if (page === "2") {
+            return {
+              headers: { "x-next-page": "3", "x-total-pages": "3" },
+              body: [
+                { ...sampleMr, id: 90003, iid: 3, title: "MR 3" },
+                { ...sampleMr, id: 90004, iid: 4, title: "MR 4" },
+              ],
+            };
+          }
+          return {
+            headers: { "x-total-pages": "3" },
+            body: [{ ...sampleMr, id: 90005, iid: 5, title: "MR 5" }],
+          };
+        }
+        if (req.path === "/projects/example-org%2Fexample-repo/merge_request/iid/42") {
+          resolvedHosts.push(req.host);
+          return { body: { ...sampleMr, id: req.host === "git.woa.com" ? 80042 : 90042 } };
+        }
+        return { status: 404, body: { message: "Not Found" } };
+      });
+
+      return Effect.gen(function* () {
+        const prProvider = yield* GongfengPullRequestProvider.make;
+
+        const page1 = yield* prProvider.listChangeRequests({
+          cwd: "/repo",
+          host: GONGFENG_PUBLIC_HOST,
+          repository: "example-org/example-repo",
+          state: "open",
+          involvement: "all",
+          viewer: "alice",
+          limit: 2,
+        });
+        assert.deepStrictEqual(
+          page1.items.map((item) => item.number),
+          [1, 2],
+        );
+        assert.strictEqual(page1.resumeAfter, "2");
+        assert.deepStrictEqual(requestedPages, ["1"]);
+
+        const page2 = yield* prProvider.listChangeRequests({
+          cwd: "/repo",
+          host: GONGFENG_PUBLIC_HOST,
+          repository: "example-org/example-repo",
+          state: "open",
+          involvement: "all",
+          viewer: "alice",
+          limit: 2,
+          cursor: {
+            resumeAfter: page1.resumeAfter,
+            updatedBefore: page1.items[1]!.updatedAt,
+            delivered: 2,
+          },
+        });
+        assert.deepStrictEqual(
+          page2.items.map((item) => item.number),
+          [3, 4],
+        );
+        assert.strictEqual(page2.resumeAfter, "3");
+        assert.deepStrictEqual(requestedPages, ["1", "2"]);
+
+        // Host-scoped globalId eviction: forgetting host A must not evict host B
+        const api = yield* GongfengApi.GongfengApi;
+        api.rememberMergeRequestGlobalId({
+          host: GONGFENG_PUBLIC_HOST,
+          repository: "example-org/example-repo",
+          iid: 42,
+          globalId: 90042,
+        });
+        api.rememberMergeRequestGlobalId({
+          host: "git.woa.com",
+          repository: "example-org/example-repo",
+          iid: 42,
+          globalId: 80042,
+        });
+        yield* (
+          prProvider.forgetChangeRequestReads as (scope?: {
+            readonly host?: string;
+            readonly repository: string;
+            readonly number?: number;
+          }) => Effect.Effect<void>
+        )({
+          host: GONGFENG_PUBLIC_HOST,
+          repository: "example-org/example-repo",
+          number: 42,
+        });
+        const woaId = yield* api.resolveMergeRequestGlobalId({
+          host: "git.woa.com",
+          repository: "example-org/example-repo",
+          iid: 42,
+        });
+        assert.strictEqual(woaId, 80042);
+        assert.deepStrictEqual(resolvedHosts, []);
       }).pipe(Effect.provide(server.layer));
     },
   );

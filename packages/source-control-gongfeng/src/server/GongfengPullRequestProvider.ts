@@ -705,54 +705,75 @@ export const make = Effect.gen(function* () {
           ...(input.involvement === "authored" && currentUser ? { author_id: currentUser.id } : {}),
         };
 
-        const paged = yield* api
-          .pages(
-            {
-              host: input.host,
-              operation: "listChangeRequests",
-              path: `/projects/${encoded}/merge_requests`,
-              query,
-              perPage: Math.min(Math.max(input.limit, 20), 100),
-              maxPages: 2,
-              startPage,
-            },
-            GongfengMergeRequestRaw,
-          )
-          .pipe(mapError("listChangeRequests"));
-
         const viewerLogin = (currentUser?.username ?? input.viewer).trim().toLowerCase();
         const items: Array<ProviderChangeRequest> = [];
-        for (const mr of paged.items) {
-          api.rememberMergeRequestGlobalId({
-            host: input.host,
-            repository: input.repository,
-            iid: mr.iid,
-            globalId: mr.id,
-          });
-          const mapped = toProviderChangeRequest(input, mr);
-          if (input.involvement === "authored") {
-            const authorMatch =
-              (currentUser !== null && mr.author?.id === currentUser.id) ||
-              mapped.author?.login.toLowerCase() === viewerLogin;
-            if (!authorMatch) continue;
-          } else if (input.involvement === "reviewing") {
-            const reviewerMatch =
-              (currentUser !== null &&
-                (mr.assignee?.id === currentUser.id ||
-                  (mr.assignees ?? []).some((a) => a.id === currentUser.id) ||
-                  (mr.reviewers ?? []).some((r) => (r.reviewer?.id ?? r.id) === currentUser.id))) ||
-              mapped.reviewRequestLogins.some((login) => login.toLowerCase() === viewerLogin);
-            if (!reviewerMatch) continue;
+        const isClientFiltered = input.involvement === "reviewing";
+        const maxScanPages = isClientFiltered ? 3 : 1;
+        const perPage = isClientFiltered
+          ? Math.min(Math.max(input.limit, 20), 100)
+          : Math.min(Math.max(input.limit, 1), 100);
+
+        let currentPage = startPage;
+        let nextPage: number | null = null;
+        let truncated = false;
+
+        for (let scanned = 0; scanned < maxScanPages; scanned++) {
+          const paged = yield* api
+            .pages(
+              {
+                host: input.host,
+                operation: "listChangeRequests",
+                path: `/projects/${encoded}/merge_requests`,
+                query,
+                perPage,
+                maxPages: 1,
+                startPage: currentPage,
+              },
+              GongfengMergeRequestRaw,
+            )
+            .pipe(mapError("listChangeRequests"));
+
+          for (const mr of paged.items) {
+            api.rememberMergeRequestGlobalId({
+              host: input.host,
+              repository: input.repository,
+              iid: mr.iid,
+              globalId: mr.id,
+            });
+            const mapped = toProviderChangeRequest(input, mr);
+            if (input.involvement === "authored") {
+              const authorMatch =
+                (currentUser !== null && mr.author?.id === currentUser.id) ||
+                mapped.author?.login.toLowerCase() === viewerLogin;
+              if (!authorMatch) continue;
+            } else if (input.involvement === "reviewing") {
+              const reviewerMatch =
+                (currentUser !== null &&
+                  (mr.assignee?.id === currentUser.id ||
+                    (mr.assignees ?? []).some((a) => a.id === currentUser.id) ||
+                    (mr.reviewers ?? []).some(
+                      (r) => (r.reviewer?.id ?? r.id) === currentUser.id,
+                    ))) ||
+                mapped.reviewRequestLogins.some((login) => login.toLowerCase() === viewerLogin);
+              if (!reviewerMatch) continue;
+            }
+            items.push(mapped);
+            if (items.length >= input.limit) break;
           }
-          items.push(mapped);
-          if (items.length >= input.limit) break;
+
+          nextPage = paged.nextPage;
+          truncated = truncated || paged.truncated || nextPage !== null;
+          if (items.length >= input.limit || nextPage === null) {
+            break;
+          }
+          currentPage = nextPage;
         }
 
         return {
           items,
-          truncated: paged.truncated || paged.nextPage !== null,
-          continues: paged.nextPage !== null,
-          ...(paged.nextPage !== null ? { resumeAfter: String(paged.nextPage) } : {}),
+          truncated: truncated || nextPage !== null,
+          continues: nextPage !== null,
+          ...(nextPage !== null ? { resumeAfter: String(nextPage) } : {}),
         };
       },
     ),
@@ -794,11 +815,16 @@ export const make = Effect.gen(function* () {
       } satisfies ProviderChangeRequestDetail;
     }),
 
-    forgetChangeRequestReads: (scope) =>
+    forgetChangeRequestReads: (scope?: {
+      readonly host?: string;
+      readonly repository: string;
+      readonly number?: number;
+    }) =>
       Effect.sync(() => {
         api.forgetMergeRequestGlobalId(
           scope
             ? {
+                ...(scope.host !== undefined ? { host: scope.host } : {}),
                 repository: scope.repository,
                 ...(scope.number !== undefined ? { iid: scope.number } : {}),
               }

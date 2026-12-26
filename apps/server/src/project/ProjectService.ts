@@ -383,7 +383,9 @@ export const make = Effect.gen(function* () {
               .pipe(Effect.orElseSucceed(Option.none)),
           )
         : undefined);
-    if (parent === undefined || parent.projectId === projectId) return;
+    if (parent === undefined || parent.archivedAt !== null || parent.projectId === projectId) {
+      return;
+    }
     return yield* new ProjectInvalidError({
       projectId,
       detail: `${workspaceRoot} is a linked git worktree of active project ${parent.projectId} (${parent.workspaceRoot}). Start a thread on project ${parent.projectId} with --worktree-path "${workspaceRoot}" instead, or set T3_ALLOW_LINKED_WORKTREE_PROJECT=1 to override.`,

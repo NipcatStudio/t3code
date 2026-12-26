@@ -25,23 +25,18 @@ const CONCURRENCY = 4;
 const NO_REDIRECT: RequestInit = { redirect: "manual" };
 
 const DEFAULT_CANDIDATES = [
-  { baseUrl: "http://127.0.0.1:8766", healthPath: "/api/lens/health", mode: "lens" as const },
-  { baseUrl: "http://127.0.0.1:8780", healthPath: "/api/lens/health", mode: "lens" as const },
-  { baseUrl: "http://127.0.0.1:8765", healthPath: "/api/health", mode: "hub" as const },
+  { baseUrl: "http://127.0.0.1:8766", healthPath: "/api/lens/health" },
+  { baseUrl: "http://127.0.0.1:8780", healthPath: "/api/lens/health" },
 ] as const;
-
-type ProbeMode = "lens" | "hub";
 
 interface HealthProbeCandidate {
   readonly baseUrl: string;
   readonly healthPath: string;
-  readonly mode: ProbeMode;
 }
 
 interface CachedHealth {
   readonly available: boolean;
   readonly baseUrl: string | null;
-  readonly mode: ProbeMode | null;
   readonly expiresAt: number;
 }
 
@@ -70,23 +65,21 @@ const LensMrPayloadSchema = Schema.Struct({
     ),
   ),
   sticky: Schema.optional(Schema.Unknown),
+  guide: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        customized: Schema.optional(Schema.Boolean),
+      }),
+    ),
+  ),
   findings: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
   asks: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
+  historyRounds: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
 });
 const decodeLensMrPayload = Schema.decodeUnknownOption(Schema.fromJsonString(LensMrPayloadSchema));
 
-const HubSessionsPayloadSchema = Schema.Union([
-  Schema.Array(Schema.Unknown),
-  Schema.Struct({
-    sessions: Schema.optional(Schema.Array(Schema.Unknown)),
-    items: Schema.optional(Schema.Array(Schema.Unknown)),
-  }),
-]);
-const decodeHubSessionsPayload = Schema.decodeUnknownOption(
-  Schema.fromJsonString(HubSessionsPayloadSchema),
-);
-
-const ENVELOPE_MARKER_RX = /<!--\s*(?:nipcat-review-kit:v1|nipcat:v1|review-kit:v1)\b([^>]*)-->/iu;
+const ENVELOPE_MARKER_RX =
+  /<!--\s*(?:nipcat:v1:|nipcat-review-kit:v1\b|review-kit:v1\b)([\s\S]*?)-->|~~~nipcat-v1\b/iu;
 const ROUND_ATTR_RX = /\bround\s*=\s*"?(\d+)"?/iu;
 const FINDINGS_ATTR_RX = /\bfindings\s*=\s*"?(\d+)"?/iu;
 const BLOCKING_ATTR_RX = /\bblocking\s*=\s*"?(\d+)"?/iu;
@@ -197,12 +190,15 @@ function summarizeLensMrPayload(text: string): PullRequestReviewKitItem {
   const data = decoded.value;
   const findingsList = data.findings ?? [];
   const asksList = data.asks ?? [];
-  const hasMetadata = Boolean(
+  const historyRoundsList = data.historyRounds ?? [];
+  const hasCurrentMeta = Boolean(
     data.hasMetadata === true ||
-    (data.sticky !== undefined && data.sticky !== null) ||
+    data.sticky != null ||
+    data.guide?.customized === true ||
     findingsList.length > 0 ||
     asksList.length > 0,
   );
+  const hasMetadata = hasCurrentMeta || historyRoundsList.length > 0;
   if (!hasMetadata) return { hasMetadata: false };
 
   const stickyObj =
@@ -210,6 +206,7 @@ function summarizeLensMrPayload(text: string): PullRequestReviewKitItem {
       ? (data.sticky as Record<string, unknown>)
       : null;
   const stickyRound = typeof stickyObj?.round === "number" ? stickyObj.round : undefined;
+  const inferredRound = historyRoundsList.length + (hasCurrentMeta ? 1 : 0);
 
   const findingsCount =
     data.counts?.findings ?? (findingsList.length > 0 ? findingsList.length : undefined);
@@ -234,14 +231,15 @@ function summarizeLensMrPayload(text: string): PullRequestReviewKitItem {
     data.counts?.openAsks ??
     (asksList.length > 0
       ? asksList.filter((item) => {
-          if (!item || typeof item !== "object") return true;
+          if (!item || typeof item !== "object") return false;
           const record = item as Record<string, unknown>;
-          const status = String(record.status ?? "open").toLowerCase();
-          return status !== "resolved" && status !== "closed";
+          return String(record.status ?? "").toLowerCase() === "open";
         }).length
       : undefined);
 
-  const round = toNonNegativeInt(data.round ?? stickyRound);
+  const round = toNonNegativeInt(
+    data.round ?? stickyRound ?? (inferredRound > 0 ? inferredRound : undefined),
+  );
   const findings = toNonNegativeInt(findingsCount);
   const blocking = toNonNegativeInt(blockingCount);
   const openAsks = toNonNegativeInt(openAsksCount);
@@ -253,29 +251,6 @@ function summarizeLensMrPayload(text: string): PullRequestReviewKitItem {
     ...(blocking === undefined ? {} : { blocking }),
     ...(openAsks === undefined ? {} : { openAsks }),
   };
-}
-
-function isReadonlyArray(value: unknown): value is ReadonlyArray<unknown> {
-  return Array.isArray(value);
-}
-
-function extractHubSessionUrls(text: string): ReadonlySet<string> {
-  const decoded = decodeHubSessionsPayload(text);
-  if (Option.isNone(decoded)) return new Set();
-  const list = isReadonlyArray(decoded.value)
-    ? decoded.value
-    : (decoded.value.sessions ?? decoded.value.items ?? []);
-  const urls = new Set<string>();
-  for (const entry of list) {
-    if (!entry || typeof entry !== "object") continue;
-    const record = entry as Record<string, unknown>;
-    for (const field of [record.mrUrl, record.mr_url, record.prUrl, record.url]) {
-      if (typeof field === "string" && isValidReviewKitMrUrl(field)) {
-        urls.add(normalizeMrUrl(field));
-      }
-    }
-  }
-  return urls;
 }
 
 export interface ReviewKitStatusProbeOptions {
@@ -371,15 +346,11 @@ export const makeReviewKitStatusProbe = Effect.fn("reviewKitStatus.makeReviewKit
           healthCache = {
             available: false,
             baseUrl: null,
-            mode: null,
             expiresAt: now + HEALTH_NEGATIVE_TTL_MS,
           };
           return healthCache;
         }
-        candidates = [
-          { baseUrl: validated, healthPath: "/api/lens/health", mode: "lens" },
-          { baseUrl: validated, healthPath: "/api/health", mode: "hub" },
-        ];
+        candidates = [{ baseUrl: validated, healthPath: "/api/lens/health" }];
       } else {
         candidates = options.candidates ?? DEFAULT_CANDIDATES;
       }
@@ -393,13 +364,16 @@ export const makeReviewKitStatusProbe = Effect.fn("reviewKitStatus.makeReviewKit
           continue;
         }
         const parsed = decodeHealthPayload(result.value.text);
-        if (Option.isSome(parsed) && parsed.value.ok === false) {
+        if (
+          Option.isNone(parsed) ||
+          parsed.value.ok !== true ||
+          parsed.value.mode !== "platform-lens"
+        ) {
           continue;
         }
         healthCache = {
           available: true,
           baseUrl: candidate.baseUrl,
-          mode: candidate.mode,
           expiresAt: now + HEALTH_POSITIVE_TTL_MS,
         };
         return healthCache;
@@ -408,7 +382,6 @@ export const makeReviewKitStatusProbe = Effect.fn("reviewKitStatus.makeReviewKit
       healthCache = {
         available: false,
         baseUrl: null,
-        mode: null,
         expiresAt: now + HEALTH_NEGATIVE_TTL_MS,
       };
       return healthCache;
@@ -418,7 +391,7 @@ export const makeReviewKitStatusProbe = Effect.fn("reviewKitStatus.makeReviewKit
       rawUrls: ReadonlyArray<string>,
     ): Effect.fn.Return<PullRequestReviewKitResponse> {
       const health = yield* probeHealth();
-      if (!health.available || health.baseUrl === null || health.mode === null) {
+      if (!health.available || health.baseUrl === null) {
         return {
           available: false,
           lensEmbedBaseUrl: null,
@@ -427,7 +400,6 @@ export const makeReviewKitStatusProbe = Effect.fn("reviewKitStatus.makeReviewKit
       }
 
       const baseUrl = health.baseUrl;
-      const mode = health.mode;
       const uniqueUrls: Array<string> = [];
       const seen = new Set<string>();
       for (const raw of rawUrls) {
@@ -448,17 +420,6 @@ export const makeReviewKitStatusProbe = Effect.fn("reviewKitStatus.makeReviewKit
       }
 
       const now = yield* Clock.currentTimeMillis;
-      let hubSessionUrls: ReadonlySet<string> | null = null;
-      if (mode === "hub") {
-        const sessionsRes = yield* fetchGet(`${baseUrl}/api/sessions`, MR_QUERY_TIMEOUT);
-        hubSessionUrls =
-          Option.isSome(sessionsRes) &&
-          sessionsRes.value.status >= 200 &&
-          sessionsRes.value.status < 300
-            ? extractHubSessionUrls(sessionsRes.value.text)
-            : new Set();
-      }
-
       const resolvedEntries = yield* Effect.forEach(
         uniqueUrls,
         (url) =>
@@ -482,22 +443,16 @@ export const makeReviewKitStatusProbe = Effect.fn("reviewKitStatus.makeReviewKit
                 }
               }
 
-              // L2 loopback query path.
+              // L2 loopback query path against platform-lens.
               let item: PullRequestReviewKitItem = { hasMetadata: false };
-              if (mode === "hub") {
-                if (hubSessionUrls !== null && hubSessionUrls.has(normalizeMrUrl(url))) {
-                  item = { hasMetadata: true };
-                }
-              } else {
-                const queryUrl = `${baseUrl}/api/lens/mr?url=${encodeURIComponent(url)}&summaryOnly=1`;
-                const response = yield* fetchGet(queryUrl, MR_QUERY_TIMEOUT);
-                if (
-                  Option.isSome(response) &&
-                  response.value.status >= 200 &&
-                  response.value.status < 300
-                ) {
-                  item = summarizeLensMrPayload(response.value.text);
-                }
+              const queryUrl = `${baseUrl}/api/lens/mr?url=${encodeURIComponent(url)}&summaryOnly=1`;
+              const response = yield* fetchGet(queryUrl, MR_QUERY_TIMEOUT);
+              if (
+                Option.isSome(response) &&
+                response.value.status >= 200 &&
+                response.value.status < 300
+              ) {
+                item = summarizeLensMrPayload(response.value.text);
               }
 
               setCachedMr(cacheKey, item, now);

@@ -97,24 +97,9 @@ jobs:
             exit 1
           fi
 
-      - name: Setup Node.js and pnpm
+      - name: Setup Vite+ and workspace dependencies
         if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true'
-        uses: actions/setup-node@v4
-        with:
-          node-version: "26.15.1"
-
-      - name: Enable pnpm
-        if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          corepack enable
-          corepack prepare pnpm@12.26.0 --activate
-
-      - name: Install dependencies
-        if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true'
-        shell: bash
-        run: pnpm install --frozen-lockfile
+        uses: ./.github/actions/setup-ci-deps
 
       - name: Privacy and hygiene gate
         if: steps.target.outputs.up_to_date != 'true' && steps.rebase.outputs.rebased == 'true'
@@ -134,8 +119,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pnpm run check
-          pnpm exec vp test run --config vite.config.ts \
+          vp run --filter @t3tools/desktop ensure:electron
+          vp run check
+          vp test run --config vite.config.ts \
             packages/source-control-gongfeng/test/GongfengPullRequestProvider.test.ts \
             apps/server/src/pullRequest/reviewKitStatus.test.ts \
             apps/server/src/pullRequest/http.test.ts \
@@ -166,6 +152,7 @@ jobs:
           next_seq="$(( ${latest_seq:-0} + 1 ))"
           release_tag="${prefix}${next_seq}"
 
+          release_sha="$(git rev-parse HEAD)"
           git push --force-with-lease origin HEAD:refs/heads/main
           git checkout --detach HEAD
           git tag -a "$release_tag" -m "Release ${release_tag} (rebased on ${upstream_tag})"
@@ -173,8 +160,8 @@ jobs:
           gh workflow run nipcat-release.yml \
             --ref main \
             -f "version=${release_tag#v}" \
-            -f "ref=${release_tag}"
-          echo "Published ${release_tag} and dispatched nipcat-release.yml."
+            -f "ref=${release_sha}"
+          echo "Published ${release_tag} (${release_sha}) and dispatched nipcat-release.yml."
 
       - name: Open conflict issue on sync failure
         if: failure() && steps.target.outputs.up_to_date != 'true'

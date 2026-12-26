@@ -1,17 +1,29 @@
 import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { executeConnectedEnvironmentHttpRequest } from "@t3tools/client-runtime/state/environmentHttpAuth";
 import { createRuntimeCommand, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import { visibleThreadPullRequests } from "@t3tools/client-runtime/thread-pull-requests";
+import {
+  normalizeThreadPullRequestKey,
+  visibleThreadPullRequests,
+} from "@t3tools/client-runtime/thread-pull-requests";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { PullRequestReviewKitItem } from "@t3tools/contracts/environmentHttp";
 import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
 import { useNavigate } from "@tanstack/react-router";
 import * as Effect from "effect/Effect";
-import { type MouseEvent, useSyncExternalStore } from "react";
+import { useGT } from "gt-react";
+import { type MouseEvent, useEffect, useSyncExternalStore } from "react";
 
+import { tunnelsEnvironmentLoopback } from "~/browser/browserTargetResolver";
+import { environmentCatalog } from "~/connection/catalog";
 import { connectionAtomRuntime } from "~/connection/runtime";
+import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { readLocalApi } from "~/localApi";
 import { previewStateAtom } from "~/previewStateStore";
 import { useRightPanelStore } from "~/rightPanelStore";
@@ -25,11 +37,13 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { openPreviewSession } from "../preview/openPreviewSession";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { toastManager } from "../ui/toast";
 
 const MICRO_BATCH_DELAY_MS = 50;
 const CLIENT_CACHE_TTL_MS = 60_000;
 const CLIENT_UNAVAILABLE_TTL_MS = 15_000;
 const MAX_BATCH_SIZE = 50;
+const MAX_STATUS_CACHE_SIZE = 512;
 
 interface CachedReviewKitStatus {
   readonly available: boolean;
@@ -90,6 +104,16 @@ function cacheKey(environmentId: EnvironmentId, url: string): string {
   return `${environmentId}\n${url}`;
 }
 
+function setStatusCacheEntry(key: string, value: CachedReviewKitStatus): void {
+  if (statusCache.has(key)) {
+    statusCache.delete(key);
+  } else if (statusCache.size >= MAX_STATUS_CACHE_SIZE) {
+    const oldest = statusCache.keys().next().value;
+    if (oldest !== undefined) statusCache.delete(oldest);
+  }
+  statusCache.set(key, value);
+}
+
 function notifyListeners(): void {
   for (const listener of listeners) {
     listener();
@@ -137,7 +161,7 @@ function flushEnvironmentBatch(environmentId: EnvironmentId): void {
         expiresAt: now + CLIENT_UNAVAILABLE_TTL_MS,
       });
       for (const url of urls) {
-        statusCache.set(cacheKey(environmentId, url), {
+        setStatusCacheEntry(cacheKey(environmentId, url), {
           available: false,
           lensEmbedBaseUrl: null,
           item: null,
@@ -158,7 +182,7 @@ function flushEnvironmentBatch(environmentId: EnvironmentId): void {
     const ttl = data.available ? CLIENT_CACHE_TTL_MS : CLIENT_UNAVAILABLE_TTL_MS;
     for (const url of urls) {
       const item = data.items[url] ?? null;
-      statusCache.set(cacheKey(environmentId, url), {
+      setStatusCacheEntry(cacheKey(environmentId, url), {
         available: data.available,
         lensEmbedBaseUrl: data.lensEmbedBaseUrl,
         item,
@@ -208,9 +232,12 @@ function useReviewKitMrStatus(
 ): CachedReviewKitStatus {
   const activeKey =
     enabled && environmentId !== null && url !== null ? cacheKey(environmentId, url) : null;
-  if (activeKey !== null && environmentId !== null && url !== null) {
-    enqueueReviewKitProbe(environmentId, url);
-  }
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- enqueues a debounced environment HTTP micro-batch probe outside render
+  useEffect(() => {
+    if (activeKey !== null && environmentId !== null && url !== null) {
+      enqueueReviewKitProbe(environmentId, url);
+    }
+  }, [activeKey, environmentId, url]);
   return useSyncExternalStore(
     subscribe,
     () => (activeKey === null ? EMPTY_SNAPSHOT : (statusCache.get(activeKey) ?? EMPTY_SNAPSHOT)),
@@ -241,6 +268,21 @@ function findExistingReviewHubTabId(threadRef: ScopedThreadRef, mrUrl: string): 
   return null;
 }
 
+function isLoopbackUrl(raw: string): boolean {
+  const parsed = URL.parse(raw);
+  if (parsed === null) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+}
+
+function canOpenUrlExternally(environmentId: EnvironmentId, url: string): boolean {
+  if (!isLoopbackUrl(url)) return true;
+  const target = appAtomRegistry
+    .get(environmentCatalog.catalogValueAtom)
+    .entries.get(environmentId)?.target;
+  return !tunnelsEnvironmentLoopback(target);
+}
+
 function openExternalUrl(url: string): void {
   const localApi = readLocalApi();
   if (localApi) {
@@ -257,6 +299,7 @@ async function openReviewKitInThread(input: {
   readonly lensEmbedBaseUrl: string;
   readonly mrUrl: string;
   readonly openPreview: Parameters<typeof openPreviewSession>[0]["openPreview"];
+  readonly failureToast: { readonly title: string; readonly description: string };
 }): Promise<void> {
   const existingTabId = findExistingReviewHubTabId(input.threadRef, input.mrUrl);
   if (existingTabId !== null) {
@@ -273,7 +316,15 @@ async function openReviewKitInThread(input: {
     useRightPanelStore.getState().openBrowser(input.threadRef, result.value.tabId);
     return;
   }
-  openExternalUrl(embedUrl);
+  if (canOpenUrlExternally(input.threadRef.environmentId, embedUrl)) {
+    openExternalUrl(embedUrl);
+    return;
+  }
+  toastManager.add({
+    type: "error",
+    title: input.failureToast.title,
+    description: input.failureToast.description,
+  });
 }
 
 function formatBadgeLabel(item: PullRequestReviewKitItem): string {
@@ -336,6 +387,7 @@ export function ReviewKitDiffHeaderEntry(props: {
   readonly threadRef: ScopedThreadRef | null;
   readonly visible: boolean;
 }) {
+  const gt = useGT();
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
   const target = useQuietThreadShellSelector(props.threadRef, (shell) => {
     if (shell === null) return null;
@@ -378,8 +430,12 @@ export function ReviewKitDiffHeaderEntry(props: {
         variant="outline"
         size="xs"
         onClick={(event: MouseEvent<HTMLButtonElement>) => {
-          if (event.metaKey || event.ctrlKey) {
-            openExternalUrl(buildReviewHubEmbedUrl(lensBase, mrUrl));
+          const embedUrl = buildReviewHubEmbedUrl(lensBase, mrUrl);
+          if (
+            (event.metaKey || event.ctrlKey) &&
+            canOpenUrlExternally(activeThreadRef.environmentId, embedUrl)
+          ) {
+            openExternalUrl(embedUrl);
             return;
           }
           void openReviewKitInThread({
@@ -387,6 +443,10 @@ export function ReviewKitDiffHeaderEntry(props: {
             lensEmbedBaseUrl: lensBase,
             mrUrl,
             openPreview,
+            failureToast: {
+              title: gt`Could not open Review Hub in-app`,
+              description: gt`Preview tunnel is unavailable for this remote environment.`,
+            },
           });
         }}
       >
@@ -403,14 +463,21 @@ export function ReviewKitDetailAction(props: {
   readonly number: number;
   readonly threadRef: ScopedThreadRef | null;
 }) {
+  const gt = useGT();
   const navigate = useNavigate();
+  const newThread = useNewThreadHandler();
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
   const status = useReviewKitMrStatus(props.environmentId, props.url);
+  const parsedLink = sourceControlClients.parseChangeRequestUrl(props.url)?.link ?? null;
+  const linkedThreadsInput =
+    parsedLink === null
+      ? props.reference
+      : { ...props.reference, ...normalizeThreadPullRequestKey(parsedLink) };
   const linkedThreadsQuery = useEnvironmentQuery(
     props.threadRef === null && status.available && status.item?.hasMetadata
       ? pullRequestEnvironment.linkedThreads({
           environmentId: props.environmentId,
-          input: props.reference,
+          input: linkedThreadsInput,
         })
       : null,
   );
@@ -428,16 +495,25 @@ export function ReviewKitDetailAction(props: {
         variant="outline"
         size="xs"
         onClick={(event: MouseEvent<HTMLButtonElement>) => {
-          if (event.metaKey || event.ctrlKey) {
-            openExternalUrl(buildReviewHubEmbedUrl(lensBase, mrUrl));
+          const embedUrl = buildReviewHubEmbedUrl(lensBase, mrUrl);
+          if (
+            (event.metaKey || event.ctrlKey) &&
+            canOpenUrlExternally(props.environmentId, embedUrl)
+          ) {
+            openExternalUrl(embedUrl);
             return;
           }
+          const failureToast = {
+            title: gt`Could not open Review Hub in-app`,
+            description: gt`Preview tunnel is unavailable for this remote environment.`,
+          };
           if (props.threadRef !== null) {
             void openReviewKitInThread({
               threadRef: props.threadRef,
               lensEmbedBaseUrl: lensBase,
               mrUrl,
               openPreview,
+              failureToast,
             });
             return;
           }
@@ -458,10 +534,34 @@ export function ReviewKitDetailAction(props: {
               lensEmbedBaseUrl: lensBase,
               mrUrl,
               openPreview,
+              failureToast,
             });
             return;
           }
-          openExternalUrl(buildReviewHubEmbedUrl(lensBase, mrUrl));
+          void (async () => {
+            const created = await newThread(
+              scopeProjectRef(props.environmentId, props.reference.projectId),
+            ).catch(() => null);
+            if (created !== null) {
+              await openReviewKitInThread({
+                threadRef: scopeThreadRef(props.environmentId, created.threadId),
+                lensEmbedBaseUrl: lensBase,
+                mrUrl,
+                openPreview,
+                failureToast,
+              });
+              return;
+            }
+            if (canOpenUrlExternally(props.environmentId, embedUrl)) {
+              openExternalUrl(embedUrl);
+              return;
+            }
+            toastManager.add({
+              type: "error",
+              title: gt`Could not open Review Hub in-app`,
+              description: gt`Unable to create a thread context for this project.`,
+            });
+          })();
         }}
       >
         {formatActionLabel(status.item)}
