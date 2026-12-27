@@ -7,6 +7,7 @@ import * as Forgejo from "@t3tools/source-control-forgejo/shared/definition";
 import * as GitCafe from "@t3tools/source-control-gitcafe/shared/definition";
 import * as GitHub from "@t3tools/source-control-github/shared/definition";
 import * as GitLab from "@t3tools/source-control-gitlab/shared/definition";
+import * as Gongfeng from "@t3tools/source-control-gongfeng/shared/definition";
 import * as TanStackSource from "@t3tools/source-control-tanstack-source/shared/definition";
 
 export { canonicalizePullRequestUrl as canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-gitcafe/shared/definition";
@@ -22,6 +23,7 @@ export const builtInSourceControlDefinitions = makeSourceControlDefinitionRegist
     GitHub.definition,
     CursorOrigin.definition,
     GitLab.definition,
+    Gongfeng.definition,
     GitCafe.definition,
     TanStackSource.definition,
     Forgejo.definition,
@@ -35,6 +37,7 @@ export const builtInSourceControlDefinitions = makeSourceControlDefinitionRegist
       TanStackSource.definition.kind,
       CursorOrigin.definition.kind,
       AzureDevOps.definition.kind,
+      Gongfeng.definition.kind,
       GitLab.definition.kind,
     ],
     recognizeRemotesIn: [
@@ -43,6 +46,7 @@ export const builtInSourceControlDefinitions = makeSourceControlDefinitionRegist
       CursorOrigin.definition.kind,
       Forgejo.definition.kind,
       GitHub.definition.kind,
+      Gongfeng.definition.kind,
       GitLab.definition.kind,
       AzureDevOps.definition.kind,
       // Bitbucket Cloud also claims self-hosted names, for a server too old to tell them apart.

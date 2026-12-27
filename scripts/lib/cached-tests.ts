@@ -109,6 +109,7 @@ const rootConfigTestPackages = new Set([
   "packages/source-control-gitcafe",
   "packages/source-control-github",
   "packages/source-control-gitlab",
+  "packages/source-control-gongfeng",
   "packages/source-control-tanstack-source",
   "packages/ssh",
   "packages/tailscale",
