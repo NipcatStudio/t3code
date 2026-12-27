@@ -316,7 +316,7 @@ export class GitManager extends Context.Service<
       /**
        * For a caller whose own commands wait for a person: the push runs the repository's hooks
        * only when `approvedDigest` is the digest of what it would run, and otherwise fails with
-       * `GitPushHooksUnapprovedError` before pushing. "off", or no hook to run, pushes with none.
+       * `GitPushHooksUnapprovedError` before pushing. With "off" or no hook to run, the driver refuses outgoing Git LFS pointers.
        */
       readonly pushHooks?: { readonly approvedDigest: string | null } | "off" | undefined;
     }) => Effect.Effect<
@@ -3568,6 +3568,9 @@ export const make = Effect.gen(function* () {
         pushes: true,
       })
       .pipe(
+        Effect.tapError((cause) =>
+          cause.operation === GitVcsDriver.CHECK_HOOKLESS_PUSH ? restorePushRemote : Effect.void,
+        ),
         Effect.mapError(
           (cause) =>
             pushHooksUnapproved(branch, cause) ??

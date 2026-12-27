@@ -6,6 +6,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { GitManagerError } from "@t3tools/contracts/git";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type { OrchestrationV2ServerCommand as OrchestrationCommand } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -1884,6 +1885,36 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
           // Still not an unrestricted push: a hook that appears later needs the approval too.
           expect(attempts).toEqual([{ approvedDigest: null }]);
           expect(Ref.getUnsafe(client.request)).toBeUndefined();
+        }),
+      );
+
+      it.effect("reports the driver's Git LFS refusal without retrying with unapproved hooks", () =>
+        Effect.gen(function* () {
+          const attempts: Array<PushHooks> = [];
+          const harness = yield* makeHarness({
+            thread: lowerThread(),
+            git: {
+              createPullRequest: ({ pushHooks, cwd }) => {
+                attempts.push(pushHooks);
+                if (pushHooks !== "off") return Effect.fail(unapproved("digest-1"));
+                return Effect.fail(
+                  new GitManagerError({
+                    cwd,
+                    operation: "createPullRequest",
+                    reason: "push-failed",
+                    detail:
+                      "Git LFS objects require git-lfs pre-push. Push with Git LFS hooks enabled.",
+                  }),
+                );
+              },
+            },
+          });
+          const error = yield* harness
+            .call("pull_request_create", args)
+            .pipe(asClient(false).provide, Effect.flip);
+          expect(error.message).toContain("git-lfs pre-push");
+          expect(attempts).toEqual([{ approvedDigest: null }, "off"]);
+          expect(yield* Ref.get(harness.commands)).toEqual([]);
         }),
       );
 

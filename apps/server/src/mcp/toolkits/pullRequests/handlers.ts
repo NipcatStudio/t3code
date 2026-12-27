@@ -1596,6 +1596,8 @@ const make = Effect.gen(function* () {
               continue;
             }
             if (answer === "unavailable") {
+              // The driver checks outgoing commits before a hookless push. A refusal for
+              // Git LFS objects ends this attempt before the PR is opened.
               hooksSkipped = true;
               return yield* create("off").pipe(
                 Effect.catchTags({ GitPushHooksUnapprovedError: createFailure }),

@@ -3789,7 +3789,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const pushed = runGit(repoDir, ["ls-remote", "origin", "refs/heads/feature/hooked"]).pipe(
         Effect.map((result) => result.stdout.trim() !== ""),
       );
-      const { manager } = yield* makeManager({
+      const { manager, providerCalls } = yield* makeManager({
         providerScenario: { prListSequence: [[], [], [], []] },
       });
       const create = (pushHooks?: { readonly approvedDigest: string | null } | "off") =>
@@ -3809,7 +3809,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
             Effect.die(new Error(`Expected a refusal for the hooks, got ${error.message}`)),
           ),
         );
-      return { repoDir, writeHook, hooksRun, pushed, create, refused };
+      return { repoDir, writeHook, hooksRun, pushed, create, refused, providerCalls };
     });
 
     it.effect("runs them for a caller that needs no approval", () =>
@@ -3859,6 +3859,30 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect(second.digest).not.toBe(first.digest);
         expect(repo.hooksRun()).toEqual([]);
         expect(yield* repo.pushed).toBe(false);
+      }),
+    );
+
+    it.effect("refuses a hookless PR push even if a later commit removed the Git LFS pointer", () =>
+      Effect.gen(function* () {
+        const repo = yield* hookedRepo();
+        repo.writeHook("pre-push");
+        NodeFS.writeFileSync(
+          NodePath.join(repo.repoDir, "asset.bin"),
+          "version https://git-lfs.github.com/spec/v1\noid sha256:" +
+            "a".repeat(64) +
+            "\nsize 123\n",
+        );
+        yield* runGit(repo.repoDir, ["add", "asset.bin"]);
+        yield* runGit(repo.repoDir, ["commit", "-m", "Asset"]);
+        yield* runGit(repo.repoDir, ["rm", "asset.bin"]);
+        yield* runGit(repo.repoDir, ["commit", "-m", "Remove asset"]);
+        yield* repo.refused({ approvedDigest: null });
+        const error = yield* repo.create("off").pipe(Effect.flip);
+        expect(error.message).toContain("git-lfs pre-push");
+        expect(error.message).toContain("approve and run Git LFS hooks");
+        expect(repo.hooksRun()).toEqual([]);
+        expect(yield* repo.pushed).toBe(false);
+        expect(created(repo.providerCalls)).toEqual([]);
       }),
     );
 

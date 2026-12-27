@@ -2005,6 +2005,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         };
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
         const limits = yield* hookLimits(input);
+        const checkedArgs =
+          input.pushes && limits?.hooksPath === "/dev/null"
+            ? yield* checkHooklessPush(input)
+            : commandInput.args;
         // Git reads these from the environment since 2.31, well before it had configured hooks.
         const env = { ...serverEnv };
         for (const name of limits?.off ?? []) {
@@ -2013,8 +2017,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         // On the command line, which every Git reads and which wins over all other configuration.
         const spawnArgs =
           limits === undefined
-            ? commandInput.args
-            : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
+            ? checkedArgs
+            : ["-c", `core.hooksPath=${limits.hooksPath}`, ...checkedArgs];
         const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
         const resolved = yield* resolveSpawnCommand("git", [], { env: spawnEnv });
         const spawnError = (cause: unknown) =>
@@ -3990,6 +3994,90 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     },
     Effect.orElseSucceed(() => false),
   );
+
+  // Inspect all outgoing commits, including pointers deleted in a later commit. Pin the push
+  // to the checked tip so a concurrent branch update cannot bypass the check.
+  const checkHooklessPush = Effect.fn("GitVcsDriver.checkHooklessPush")(function* (
+    input: GitVcsDriver.ExecuteGitInput,
+  ): Effect.fn.Return<ReadonlyArray<string>, GitCommandError> {
+    const { cwd, args } = input;
+    const operation = GitVcsDriver.CHECK_HOOKLESS_PUSH;
+    const refuse = (detail: string) =>
+      new GitCommandError({ ...gitCommandContext(input), operation, detail });
+    const unknown = refuse(
+      "Could not check the outgoing commits for Git LFS pointers. Nothing was pushed. Push with Git LFS hooks enabled before opening the pull request.",
+    );
+    const [command, separator, remote, refspec] = args;
+    const [source, destination] = refspec?.split(":") ?? [];
+    if (
+      command !== "push" ||
+      separator !== "--" ||
+      !remote ||
+      args.length !== 4 ||
+      !source ||
+      !destination?.startsWith("refs/heads/")
+    )
+      return yield* unknown;
+    const tip = (yield* runGitStdout(operation, cwd, [
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      source + "^{commit}",
+    ])).trim();
+    // A different push URL can lack objects already present at the fetch URL.
+    const exclude = (yield* pushesOnlyToFetchUrl(cwd, remote))
+      ? ["--not", "--remotes=" + remote]
+      : [];
+    // Git LFS pointers are smaller than 1024 bytes. Read just those candidate blobs and
+    // keep grep's argv below the Windows limit. A truncated scan must fail the push.
+    const objects = yield* executeGit(
+      operation,
+      cwd,
+      [
+        "--no-replace-objects",
+        "rev-list",
+        "--objects",
+        "--no-object-names",
+        "--no-commit-header",
+        "--format=",
+        "--filter=object:type=blob",
+        "--filter=blob:limit=1024",
+        tip,
+        ...exclude,
+        "--",
+      ],
+      { maxOutputBytes: 16 * 1024 * 1024 },
+    );
+    const blobs = objects.stdout.trim().split("\n").filter(Boolean);
+    const batchSize = 250;
+    for (let i = 0; i < blobs.length; i += batchSize) {
+      const result = yield* executeGit(
+        operation,
+        cwd,
+        [
+          "--no-replace-objects",
+          "grep",
+          "--name-only",
+          "--no-textconv",
+          "--all-match",
+          "--extended-regexp",
+          "-e",
+          "^version https://git-lfs[.]github[.]com/spec/v1\r?$",
+          "-e",
+          "^oid sha256:[0-9a-f]{64}\r?$",
+          ...blobs.slice(i, i + batchSize),
+          "--",
+        ],
+        { allowNonZeroExit: true },
+      );
+      if (result.exitCode === 0)
+        return yield* refuse(
+          "This push contains Git LFS objects. Disabling Git hooks skips git-lfs pre-push and can leave the remote missing those objects. Nothing was pushed. Push from a client that can approve and run Git LFS hooks, then open the pull request.",
+        );
+      if (result.exitCode !== 1) return yield* unknown;
+    }
+    return ["push", "--", remote, tip + ":" + destination];
+  });
 
   const ensureRemote: GitVcsDriver.GitVcsDriver["Service"]["ensureRemote"] = Effect.fn(
     "ensureRemote",

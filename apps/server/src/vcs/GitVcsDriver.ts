@@ -423,6 +423,9 @@ export interface PushHooks {
   readonly digest: string;
 }
 
+/** A hookless push was refused before Git started, so a temporary push remote can be restored. */
+export const CHECK_HOOKLESS_PUSH = "GitVcsDriver.checkHooklessPush";
+
 /** A push was about to run hooks other than the ones approved; `hooks` is what would run now. */
 export class PushHooksUnapprovedError extends Schema.TaggedError<PushHooksUnapprovedError>()(
   "PushHooksUnapprovedError",

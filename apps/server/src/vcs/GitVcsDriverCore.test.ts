@@ -12015,6 +12015,38 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       return { cwd: NodeFS.realpathSync(cwd), driver, ran, push, hooksRun };
     });
 
+    it.effect("checks only outgoing Git LFS pointers for the push destination", () =>
+      Effect.gen(function* () {
+        const { cwd, driver, push } = yield* repoToPush();
+        const header = "version https://git-lfs.github.com/spec/v1\r\n";
+        const oid = "oid sha256:" + "b".repeat(64) + "\r\nsize 42\r\n";
+        NodeFS.writeFileSync(NodePath.join(cwd, "asset"), header + oid);
+        yield* git(cwd, ["add", "asset"]);
+        yield* git(cwd, ["commit", "-m", "Asset"]);
+        const denied = yield* push(null).pipe(Effect.flip);
+        assert.include(denied.detail, "git-lfs pre-push");
+        assert.equal(yield* git(cwd, ["ls-remote", "origin", "refs/heads/topic"]), "");
+
+        // The remote already has this pointer. Two separate files containing one marker
+        // each are not another pointer, even though both are in the outgoing range.
+        yield* driver.pushCurrentBranch(cwd, null);
+        NodeFS.writeFileSync(NodePath.join(cwd, "header"), header);
+        NodeFS.writeFileSync(NodePath.join(cwd, "oid"), oid);
+        yield* git(cwd, ["add", "header", "oid"]);
+        yield* git(cwd, ["commit", "-m", "Ordinary files"]);
+        assert.equal((yield* push(null)).status, "pushed");
+
+        const other = yield* makeTmpDir("git-lfs-remote-");
+        yield* git(other, ["init", "--bare"]);
+        yield* git(cwd, ["remote", "set-url", "--push", "origin", other]);
+        const different = yield* driver
+          .pushCurrentBranch(cwd, null, { remoteName: "origin" })
+          .pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }), Effect.flip);
+        assert.include(different.detail, "git-lfs pre-push");
+        assert.equal(yield* git(cwd, ["ls-remote", other, "refs/heads/topic"]), "");
+      }),
+    );
+
     it.effect("turns hooks off for a Git that reads no configuration from the environment", () =>
       Effect.gen(function* () {
         if ((yield* HostProcess.Platform) === "win32") return;
