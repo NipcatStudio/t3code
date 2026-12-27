@@ -38,18 +38,14 @@ const REPOSITORY_PAGE_PATH =
   /^\/(?!groups\/)([^/]+(?:\/[^/]+)+?)(?:\/-)?\/(?:tree|blob|merge_requests|issues|commits?)\/[^/]/u;
 
 export function normalizeGongfengHost(raw: string): string | null {
-  const trimmed = raw.trim().toLowerCase();
-  if (trimmed.length === 0) return null;
-  const candidate = trimmed.includes("://") ? trimmed : `https://${trimmed}`;
-  const parsed = URL.parse(candidate);
-  if (parsed === null || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
-    return null;
-  }
-  return parsed.host.toLowerCase() || null;
+  const trimmed = raw.trim();
+  if (!/^(?:https:\/\/)?(?:\[[0-9a-f:]+\]|[\w.-]+)(?::\d+)?\/?$/iu.test(trimmed)) return null;
+  const url = URL.parse(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+  return url?.protocol === "https:" ? url.host : null;
 }
 
 export function isDefaultGongfengHost(hostOrHostname: string): boolean {
-  const normalized = hostOrHostname.trim().toLowerCase().split(":")[0] ?? "";
+  const normalized = normalizeGongfengHost(hostOrHostname) ?? "";
   return (
     normalized === GONGFENG_PUBLIC_HOST ||
     normalized.endsWith(".code.tencent.com") ||
@@ -69,27 +65,22 @@ export function parseExtraHosts(raw: string | undefined): ReadonlySet<string> {
     const normalized = normalizeGongfengHost(part);
     if (normalized !== null) {
       hosts.add(normalized);
-      const hostname = normalized.split(":")[0];
-      if (hostname) hosts.add(hostname);
     }
   }
   return hosts;
 }
 
 export function parseGongfengChangeRequestUrl(url: URL) {
-  const hostname = url.hostname.toLowerCase();
-  if (isDefaultGongfengHost(hostname)) {
-    return parseChangeRequestPath(url, CHANGE_REQUEST_PATH);
-  }
-  if (isGitLabNamedHost(hostname)) {
+  if (url.protocol !== "https:" || url.username || url.password) return null;
+  const known = isDefaultGongfengHost(url.hostname);
+  // Leave ambiguous /-/merge_requests links on unknown hosts to GitLab.
+  if (!known && (isGitLabNamedHost(url.hostname) || url.pathname.includes("/-/merge_requests/")))
     return null;
-  }
-  // On self-hosted non-GitLab domains, claim `/merge_requests/:iid` without `/-/`,
-  // leaving `/-/merge_requests/:iid` to GitLab unless the host is a known Gongfeng domain.
-  if (url.pathname.includes("/-/merge_requests/")) {
-    return null;
-  }
-  return parseChangeRequestPath(url, PLAIN_CHANGE_REQUEST_PATH);
+  const parsed = parseChangeRequestPath(
+    url,
+    known ? CHANGE_REQUEST_PATH : PLAIN_CHANGE_REQUEST_PATH,
+  );
+  return parsed && { ...parsed, host: url.host };
 }
 
 export function parsePullRequestUrl(value: string) {
@@ -104,7 +95,7 @@ export const settings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Access token",
         description:
-          "Private token or OAuth token for Tencent Gongfeng (API v3). Takes precedence over GONGFENG_TOKEN.",
+          "Private or OAuth token for https://git.code.tencent.com only. Takes precedence over GONGFENG_TOKEN there.",
         providerSettingsForm: { control: "password" },
       }),
     ),
@@ -113,7 +104,7 @@ export const settings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Additional hosts",
         description:
-          "Optional comma-separated self-hosted Gongfeng hostnames in addition to git.code.tencent.com.",
+          "Additional HTTPS hosts for discovery, including any nonstandard port. Set GONGFENG_HOST and GONGFENG_TOKEN for authentication.",
         providerSettingsForm: { placeholder: "git.example.com" },
       }),
     ),
@@ -136,9 +127,9 @@ export const definition = defineSourceControl({
   },
   repositoryPathHint: "group/project",
   publicHost: GONGFENG_PUBLIC_HOST,
-  publishDescription: GONGFENG_PUBLIC_HOST,
-  publishHost: (signedInHost) => signedInHost ?? GONGFENG_PUBLIC_HOST,
-  newRepositoryOwner: (account) => (account ? { owner: account } : null),
+  publishDescription: null,
+  publishHost: () => null,
+  newRepositoryOwner: () => null,
   defaultCloneTransport: "https",
   changeRequestUrl: ({ host, repository, number, remoteUrl, webUrl }) =>
     webUrl

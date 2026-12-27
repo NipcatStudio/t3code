@@ -5,6 +5,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -224,7 +225,7 @@ describe("Gongfeng definition URL & host parsing", () => {
     const extras = parseExtraHosts("https://git.internal.example, code.example.org:8443");
     assert.isTrue(extras.has("git.internal.example"));
     assert.isTrue(extras.has("code.example.org:8443"));
-    assert.isTrue(extras.has("code.example.org"));
+    assert.isFalse(extras.has("code.example.org"));
   });
 });
 
@@ -267,6 +268,220 @@ describe("GongfengCredentials precedence & host isolation", () => {
       ).pipe(Effect.flip, Effect.provide(s2.layer));
       assert.strictEqual(c2Evil._tag, "GongfengHostDisallowedError");
     }),
+  );
+});
+
+describe("Gongfeng origin and protocol boundaries", () => {
+  it.effect("sends settings and environment credentials only to their exact HTTPS origins", () => {
+    const server = fakeGongfeng(() => ({ body: {} }), {
+      settingsToken: "public",
+      extraHosts: "other.example,custom.example,git.code.tencent.com:8443",
+      env: { GONGFENG_HOST: "https://CUSTOM.example:8443/", GONGFENG_TOKEN: "custom" },
+    });
+    return Effect.gen(function* () {
+      const api = yield* GongfengApi.GongfengApi;
+      const probe = (host: string) => api.request({ host, operation: "probe", path: "/user" });
+      yield* probe("https://GIT.CODE.TENCENT.COM:443");
+      yield* probe("custom.example:8443");
+      for (const host of [
+        "git.woa.com",
+        "team.code.tencent.com",
+        "other.example",
+        "custom.example",
+        "custom.example:8444",
+        "git.code.tencent.com:8443",
+        "http://git.code.tencent.com",
+        "http://custom.example:8443",
+        "git.code.tencent.com@other.example",
+      ]) {
+        yield* probe(host).pipe(Effect.flip);
+      }
+      assert.deepStrictEqual(
+        server.sent.map((req) => [req.host, req.headers["private-token"]]),
+        [
+          [GONGFENG_PUBLIC_HOST, "public"],
+          ["custom.example:8443", "custom"],
+        ],
+      );
+      assert.strictEqual(
+        parseGongfengChangeRequestUrl(
+          new URL("https://custom.example:8443/org/repo/merge_requests/42"),
+        )?.host,
+        "custom.example:8443",
+      );
+      assert.isNull(
+        parseGongfengChangeRequestUrl(
+          new URL("http://git.code.tencent.com/org/repo/merge_requests/42"),
+        ),
+      );
+    }).pipe(Effect.provide(server.layer));
+  });
+
+  it.effect("never defaults an invalid explicit environment origin to the public host", () =>
+    Effect.gen(function* () {
+      for (const host of [
+        "",
+        "http://git.code.tencent.com",
+        "https://custom.example/path",
+        "https://user@custom.example",
+        "not a host",
+      ]) {
+        const server = fakeGongfeng(() => ({ body: {} }), {
+          env: { GONGFENG_HOST: host, GONGFENG_TOKEN: "custom" },
+        });
+        const error = yield* Effect.flatMap(GongfengApi.GongfengApi, (api) =>
+          api.getCurrentUser(target.host),
+        ).pipe(Effect.flip, Effect.provide(server.layer));
+        assert.include(error.detail, "GONGFENG_HOST");
+        assert.isEmpty(server.sent);
+      }
+    }),
+  );
+
+  it.effect.each([404, 405])(
+    "resolves the exact IID through the list and global detail after HTTP %i",
+    (status) => {
+      const server = fakeGongfeng((req) => {
+        if (req.path.endsWith("/iid/42")) return { status, body: {} };
+        if (req.path.endsWith("/merge_requests")) {
+          assert.strictEqual(req.query.get("iid"), "42");
+          return {
+            body: [
+              { iid: 41, id: 123 },
+              { iid: 42, global_id: 90042 },
+            ],
+          };
+        }
+        assert.isTrue(req.path.endsWith("/merge_request/90042"));
+        return { body: sampleMr };
+      });
+      return Effect.gen(function* () {
+        const sc = yield* GongfengSourceControlProvider.make;
+        const pr = yield* GongfengPullRequestProvider.make;
+        assert.strictEqual(
+          (yield* sc.getChangeRequest({ cwd: target.cwd, reference: sampleMr.web_url })).number,
+          42,
+        );
+        assert.strictEqual((yield* pr.getChangeRequest(target)).title, sampleMr.title);
+        assert.lengthOf(server.sent, 6);
+      }).pipe(Effect.provide(server.layer));
+    },
+  );
+
+  it.effect(
+    "refuses mismatched or ambiguous identities before writing and never falls back on 403",
+    () =>
+      Effect.gen(function* () {
+        for (const [status, rows, detail] of [
+          [403, [], sampleMr],
+          [200, [], { ...sampleMr, iid: 43 }],
+          [404, [{ iid: 43, id: 90042 }], sampleMr],
+          [404, [sampleMr, { ...sampleMr, id: 3 }], sampleMr],
+          [405, [{ ...sampleMr, global_id: 3 }], sampleMr],
+          [404, [sampleMr], { ...sampleMr, id: 3 }],
+          [
+            404,
+            [sampleMr],
+            { ...sampleMr, web_url: "https://git.code.tencent.com/team/other/merge_requests/42" },
+          ],
+          [404, [{ ...sampleMr, target_project_id: 1 }], { ...sampleMr, target_project_id: 2 }],
+        ] as const) {
+          const server = fakeGongfeng((req) =>
+            req.path.endsWith("/iid/42")
+              ? { status, body: detail }
+              : { body: req.path.endsWith("/merge_requests") ? rows : detail },
+          );
+          yield* Effect.flatMap(GongfengPullRequestProvider.make, (pr) =>
+            pr.comment({ ...target, body: "no" }),
+          ).pipe(Effect.flip, Effect.provide(server.layer));
+          assert.isTrue(server.sent.every((req) => req.method === "GET"));
+          if (status === 403 || status === 200) assert.lengthOf(server.sent, 1);
+        }
+      }),
+  );
+
+  it.effect(
+    "rejects oversized files before decoding and caps streamed changes even without Content-Length",
+    () =>
+      Effect.gen(function* () {
+        const mib = 1024 * 1024;
+        for (const [diff, response] of [
+          [false, { body: { size: mib + 1, content: "YQ==" } }],
+          [false, { body: { content: Buffer.alloc(mib + 1).toString("base64") } }],
+          [false, { body: { encoding: "text", content: "文".repeat(400000) } }],
+          [false, new Response("{}", { headers: { "content-length": String(2 * mib + 1) } })],
+          [false, new Response(new Uint8Array(2 * mib + 1))],
+          [true, new Response("{}", { headers: { "content-length": String(8 * mib + 1) } })],
+          [
+            true,
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new Uint8Array(8 * mib));
+                  controller.enqueue(new Uint8Array(1));
+                  controller.close();
+                },
+              }),
+            ),
+          ],
+        ] as const) {
+          const server = fakeGongfeng((req) =>
+            req.path.endsWith("/iid/42") ? { body: sampleMr } : response,
+          );
+          yield* Effect.gen(function* () {
+            const pr = yield* GongfengPullRequestProvider.make;
+            assert.isDefined(pr.getDiffFileContents);
+            const error = diff
+              ? yield* pr.getDiff(target).pipe(Effect.flip)
+              : yield* pr
+                  .getDiffFileContents({ ...target, changeType: "new", oldPath: "a", newPath: "a" })
+                  .pipe(Effect.flip);
+            assert.include(error.detail, "limit");
+          }).pipe(Effect.provide(server.layer));
+        }
+      }),
+  );
+
+  it.effect(
+    "keeps same-repository MR creation available without offering repository creation",
+    () => {
+      const server = fakeGongfeng((req) => {
+        assert.strictEqual(req.method, "POST");
+        assert.strictEqual(req.path, "/projects/example-org%2Fexample-repo/merge_requests");
+        assert.deepStrictEqual(req.body, {
+          source_branch: "feat/demo",
+          target_branch: "main",
+          title: sampleMr.title,
+          description: "body",
+        });
+        return { body: sampleMr };
+      });
+      return Effect.gen(function* () {
+        assert.isNull(definition.publishDescription);
+        assert.isNull(definition.newRepositoryOwner());
+        const fs = yield* FileSystem.FileSystem;
+        const bodyFile = yield* fs.makeTempFileScoped();
+        yield* fs.writeFileString(bodyFile, "body");
+        const sc = yield* GongfengSourceControlProvider.make;
+        const result = yield* sc.createChangeRequest({
+          cwd: target.cwd,
+          bodyFile,
+          headSelector: "feat/demo",
+          baseRefName: "main",
+          title: sampleMr.title,
+          context: {
+            remoteName: "origin",
+            remoteUrl: "https://git.code.tencent.com/example-org/example-repo.git",
+            provider: {
+              kind: definition.kind,
+              name: definition.label,
+              baseUrl: "https://git.code.tencent.com",
+            },
+          },
+        });
+        assert.strictEqual(result?.number, 42);
+      }).pipe(Effect.provide(server.layer));
+    },
   );
 });
 
@@ -549,6 +764,21 @@ describe("GongfengPullRequestProvider & GongfengSourceControlProvider", () => {
         // Standalone note #30
         assert.strictEqual(activity.comments.length, 1);
         assert.strictEqual(activity.comments[0]?.id, "30");
+
+        for (const [threadId, expected] of [
+          ["10", true],
+          ["20", true],
+          ["11", false],
+          ["999", false],
+        ] as const) {
+          const permissions = yield* prProvider.getViewerPermissions({ ...target, threadId });
+          assert.strictEqual(permissions.threadVerified, expected);
+        }
+        const failed = yield* prProvider
+          .replyToThread({ ...target, threadId: "999", body: "wrong MR" })
+          .pipe(Effect.flip);
+        assert.strictEqual(failed.reason, "not-found");
+        assert.isEmpty(postedBodies);
 
         // Write operations
         yield* prProvider.comment({ ...target, body: "LGTM" });

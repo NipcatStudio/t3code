@@ -1,4 +1,3 @@
-import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -13,6 +12,8 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import * as Stream from "effect/Stream";
+import { normalizeGongfengHost, parsePullRequestUrl } from "../shared/definition.ts";
 import * as GongfengCredentials from "./GongfengCredentials.ts";
 
 const NO_REDIRECT: RequestInit = { redirect: "manual" };
@@ -24,6 +25,8 @@ const MAX_PAGES = 10;
 const GLOBAL_ID_CACHE_CAPACITY = 512;
 const USER_CACHE_TTL = Duration.minutes(5);
 const MAX_PROBLEM_TEXT = 300;
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const normalizeHost = (host: string) => normalizeGongfengHost(host) ?? host;
 
 export const GongfengApiFailure = Schema.Literals([
   "unauthenticated",
@@ -47,6 +50,8 @@ export class GongfengApiError extends Schema.TaggedError<GongfengApiError>()("Go
   }
 }
 
+const isGongfengApiError = Schema.is(GongfengApiError);
+
 export interface GongfengApiRequest {
   readonly host: string;
   readonly operation: string;
@@ -55,6 +60,7 @@ export interface GongfengApiRequest {
   readonly path: string;
   readonly query?: Readonly<Record<string, string | number | boolean | undefined>>;
   readonly body?: unknown;
+  readonly maxResponseBytes?: number;
 }
 
 export interface GongfengApiResponse {
@@ -97,6 +103,9 @@ export class GongfengApi extends Context.Service<
       schema: Schema.Codec<A, I>,
     ) => Effect.Effect<GongfengPagedResult<A>, GongfengApiError>;
     readonly getCurrentUser: (host: string) => Effect.Effect<GongfengUser, GongfengApiError>;
+    readonly resolveMergeRequest: (
+      input: MergeRequestLookup,
+    ) => Effect.Effect<GongfengMergeRequestRaw, GongfengApiError>;
     readonly resolveMergeRequestGlobalId: (input: {
       readonly host: string;
       readonly repository: string;
@@ -134,10 +143,82 @@ const GongfengUserRaw = Schema.Struct({
 });
 const decodeUserRaw = Schema.decodeEffect(Schema.fromJsonString(GongfengUserRaw));
 
+interface MergeRequestLookup {
+  readonly host: string;
+  readonly operation: string;
+  readonly repository: string;
+  readonly iid: number;
+}
+
 const MergeRequestIdRaw = Schema.Struct({
-  id: Schema.Number,
-  iid: Schema.optional(Schema.Number),
+  id: Schema.optional(Schema.Int),
+  global_id: Schema.optional(Schema.Int),
+  iid: Schema.Int,
+  web_url: Schema.optional(Schema.NullOr(Schema.String)),
+  target_project_id: Schema.optional(Schema.NullOr(Schema.Int)),
 });
+
+export const GongfengActorRaw = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.Number)),
+  username: Schema.optional(Schema.NullOr(Schema.String)),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  avatar_url: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export type GongfengActorRaw = typeof GongfengActorRaw.Type;
+
+const GongfengReviewerRaw = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.Number)),
+  username: Schema.optional(Schema.NullOr(Schema.String)),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  avatar_url: Schema.optional(Schema.NullOr(Schema.String)),
+  reviewer: Schema.optional(Schema.NullOr(GongfengActorRaw)),
+});
+
+export const GongfengMergeRequestRaw = Schema.Struct({
+  ...MergeRequestIdRaw.fields,
+  title: Schema.String,
+  description: Schema.optional(Schema.NullOr(Schema.String)),
+  state: Schema.String,
+  source_branch: Schema.String,
+  target_branch: Schema.String,
+  source_commit: Schema.optional(Schema.NullOr(Schema.String)),
+  target_commit: Schema.optional(Schema.NullOr(Schema.String)),
+  base_commit: Schema.optional(Schema.NullOr(Schema.String)),
+  sha: Schema.optional(Schema.NullOr(Schema.String)),
+  merge_commit_sha: Schema.optional(Schema.NullOr(Schema.String)),
+  merge_status: Schema.optional(Schema.NullOr(Schema.String)),
+  work_in_progress: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  draft: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  created_at: Schema.optional(Schema.NullOr(Schema.String)),
+  updated_at: Schema.optional(Schema.NullOr(Schema.String)),
+  merged_at: Schema.optional(Schema.NullOr(Schema.String)),
+  closed_at: Schema.optional(Schema.NullOr(Schema.String)),
+  author: Schema.optional(Schema.NullOr(GongfengActorRaw)),
+  assignee: Schema.optional(Schema.NullOr(GongfengActorRaw)),
+  assignees: Schema.optional(Schema.NullOr(Schema.Array(GongfengActorRaw))),
+  reviewers: Schema.optional(Schema.NullOr(Schema.Array(GongfengReviewerRaw))),
+  labels: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
+  changes_count: Schema.optional(Schema.NullOr(Schema.Union([Schema.Number, Schema.String]))),
+  source_project_id: Schema.optional(Schema.NullOr(Schema.Number)),
+});
+export type GongfengMergeRequestRaw = typeof GongfengMergeRequestRaw.Type;
+
+function matchingId(input: MergeRequestLookup, mr: typeof MergeRequestIdRaw.Type) {
+  if (mr.iid !== input.iid || mr.iid <= 0) return null;
+  const id = mr.global_id ?? mr.id;
+  if (id === undefined || id <= 0 || (mr.id !== undefined && mr.id !== id)) return null;
+  if (mr.web_url) {
+    const link = parsePullRequestUrl(mr.web_url);
+    if (
+      !link ||
+      link.host !== normalizeHost(input.host) ||
+      link.number !== input.iid ||
+      link.repository !== input.repository
+    )
+      return null;
+  }
+  return id;
+}
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const METHOD_PRESERVING = new Set([307, 308]);
@@ -220,7 +301,7 @@ export const make = Effect.gen(function* () {
   const globalIdLru = new Map<string, number>();
 
   const lruKey = (host: string, repository: string, iid: number) =>
-    `${normalizeHost(host)}\n${repository.trim().toLowerCase()}\n${iid}`;
+    `${normalizeHost(host)}\n${repository.trim()}\n${iid}`;
 
   const rememberMergeRequestGlobalId = (input: {
     readonly host: string;
@@ -261,7 +342,7 @@ export const make = Effect.gen(function* () {
       return;
     }
     const hostPrefix = scope.host !== undefined ? normalizeHost(scope.host) : null;
-    const repoMatch = scope.repository?.trim().toLowerCase() ?? null;
+    const repoMatch = scope.repository?.trim() ?? null;
     for (const key of globalIdLru.keys()) {
       const [h, r, i] = key.split("\n");
       if (hostPrefix !== null && h !== hostPrefix) continue;
@@ -331,7 +412,25 @@ export const make = Effect.gen(function* () {
             Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
             Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT),
           );
-        const text = yield* response.text;
+        const limit = input.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+        const tooLarge = fail(input, {
+          status: response.status,
+          reason: "failed",
+          detail: `Tencent Gongfeng response exceeds the ${limit} byte limit.`,
+        });
+        if (Number(response.headers["content-length"]) > limit) return yield* tooLarge;
+        let bytes = 0;
+        let text = "";
+        if (response.status !== 204 && response.status !== 205 && response.status !== 304) {
+          const decoder = new TextDecoder();
+          yield* Stream.runForEach(response.stream, (chunk) => {
+            bytes += chunk.byteLength;
+            if (bytes > limit) return Effect.fail(tooLarge);
+            text += decoder.decode(chunk, { stream: true });
+            return Effect.void;
+          });
+          text += decoder.decode();
+        }
         const headers: Record<string, string | undefined> = {};
         for (const [key, value] of Object.entries(response.headers)) {
           headers[key.toLowerCase()] = value;
@@ -345,12 +444,14 @@ export const make = Effect.gen(function* () {
       }).pipe(
         Effect.timeout(TIMEOUT),
         Effect.mapError((cause) =>
-          fail(input, {
-            status: null,
-            reason: "failed",
-            detail: `Could not reach Tencent Gongfeng on ${host}.`,
-            cause,
-          }),
+          isGongfengApiError(cause)
+            ? cause
+            : fail(input, {
+                status: null,
+                reason: "failed",
+                detail: `Could not reach Tencent Gongfeng on ${host}.`,
+                cause,
+              }),
         ),
       );
     };
@@ -565,29 +666,64 @@ export const make = Effect.gen(function* () {
     return { items, nextPage, totalPages, total, truncated };
   });
 
+  const resolveMergeRequest = Effect.fn("GongfengApi.resolveMergeRequest")(function* (
+    input: MergeRequestLookup,
+  ) {
+    const project = `/projects/${encodeGongfengProjectPath(input.repository)}`;
+    const mismatch = fail(input, {
+      status: null,
+      reason: "failed",
+      detail: "Tencent Gongfeng returned an inconsistent merge request identity.",
+    });
+    const detail = (path: string) =>
+      json({ host: input.host, operation: input.operation, path }, GongfengMergeRequestRaw);
+    const mr = yield* detail(`${project}/merge_request/iid/${input.iid}`).pipe(
+      Effect.catchIf(
+        (error) => error.status === 404 || error.status === 405,
+        () =>
+          Effect.gen(function* () {
+            const rows = yield* json(
+              {
+                host: input.host,
+                operation: input.operation,
+                path: `${project}/merge_requests`,
+                query: { iid: input.iid },
+              },
+              Schema.Array(MergeRequestIdRaw),
+            );
+            const matches = rows.filter((row) => row.iid === input.iid);
+            const row = matches[0];
+            if (!row)
+              return yield* fail(input, {
+                status: 404,
+                reason: "not-found",
+                detail: "Merge request not found.",
+              });
+            const id = matchingId(input, row);
+            if (matches.length !== 1 || id === null) return yield* mismatch;
+            const result = yield* detail(`${project}/merge_request/${id}`);
+            if (
+              matchingId(input, result) !== id ||
+              (row.target_project_id != null &&
+                result.target_project_id != null &&
+                row.target_project_id !== result.target_project_id)
+            )
+              return yield* mismatch;
+            return result;
+          }),
+      ),
+    );
+    const globalId = matchingId(input, mr);
+    if (globalId === null) return yield* mismatch;
+    rememberMergeRequestGlobalId({ ...input, globalId });
+    return { ...mr, id: globalId };
+  });
+
   const resolveMergeRequestGlobalId = Effect.fn("GongfengApi.resolveMergeRequestGlobalId")(
-    function* (input: {
-      readonly host: string;
-      readonly repository: string;
-      readonly iid: number;
-    }) {
+    function* (input: Omit<MergeRequestLookup, "operation">) {
       const cached = peekGlobalId(input.host, input.repository, input.iid);
       if (cached !== undefined) return cached;
-      const encoded = encodeGongfengProjectPath(input.repository);
-      const mr = yield* json(
-        {
-          host: input.host,
-          operation: "resolveMergeRequestGlobalId",
-          path: `/projects/${encoded}/merge_request/iid/${input.iid}`,
-        },
-        MergeRequestIdRaw,
-      );
-      rememberMergeRequestGlobalId({
-        host: input.host,
-        repository: input.repository,
-        iid: input.iid,
-        globalId: mr.id,
-      });
+      const mr = yield* resolveMergeRequest({ ...input, operation: "resolveMergeRequestGlobalId" });
       return mr.id;
     },
   );
@@ -599,6 +735,7 @@ export const make = Effect.gen(function* () {
     getCurrentUser: Effect.fn("GongfengApi.getCurrentUser")(function* (host) {
       return yield* Cache.get(userCache, normalizeHost(host));
     }),
+    resolveMergeRequest,
     resolveMergeRequestGlobalId,
     rememberMergeRequestGlobalId,
     forgetMergeRequestGlobalId,

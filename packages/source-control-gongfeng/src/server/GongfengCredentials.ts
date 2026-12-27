@@ -4,7 +4,6 @@ import {
 } from "@t3tools/contracts/settingsSecretValue";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
-import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import { readSourceControlHostSettings } from "@t3tools/source-control-core/shared/definition";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -64,7 +63,17 @@ export class GongfengHostDisallowedError extends Schema.TaggedError<GongfengHost
   }
 }
 
+class GongfengInvalidHostError extends Schema.TaggedError<GongfengInvalidHostError>()(
+  "GongfengInvalidHostError",
+  {},
+) {
+  override get message(): string {
+    return "GONGFENG_HOST must be an HTTPS origin or hostname with an optional port.";
+  }
+}
+
 export type GongfengCredentialUnavailableError =
+  | GongfengInvalidHostError
   | GongfengNotConfiguredError
   | GongfengInvalidTokenError
   | GongfengHostDisallowedError
@@ -99,48 +108,16 @@ export function gongfengAuthHeader(
   return HEADER_SAFE.test(trimmed) ? { "private-token": trimmed } : null;
 }
 
-/** Resolve the single host that environment tokens are scoped to (default: git.code.tencent.com). */
-function environmentTokenHost(env: Readonly<Record<string, string | undefined>>): string {
-  const configured = env.GONGFENG_HOST?.trim();
-  if (!configured) return GONGFENG_PUBLIC_HOST;
-  return normalizeGongfengHost(configured) ?? GONGFENG_PUBLIC_HOST;
-}
-
-/** Restrict GONGFENG_TOKEN strictly to the configured env host. */
-function environmentToken(
-  host: string,
-  env: Readonly<Record<string, string | undefined>>,
-): string | null {
-  const target = normalizeHost(host);
-  const bound = environmentTokenHost(env);
-  if (target !== bound && target.split(":")[0] !== bound.split(":")[0]) {
-    return null;
-  }
-  return env.GONGFENG_TOKEN?.trim() || null;
-}
-
-function hostMatchesSet(host: string, hosts: ReadonlySet<string>): boolean {
-  const normalized = normalizeHost(host);
-  const hostname = normalized.split(":")[0] ?? "";
-  return hosts.has(normalized) || (hostname.length > 0 && hosts.has(hostname));
-}
-
-function isAllowedWithExtra(
-  host: string,
-  extra: ReadonlySet<string>,
-  env: Readonly<Record<string, string | undefined>>,
-): boolean {
-  const normalized = normalizeHost(host);
-  if (isDefaultGongfengHost(normalized)) return true;
-  if (hostMatchesSet(normalized, extra)) return true;
-  const envHost = environmentTokenHost(env);
-  return normalized === envHost || normalized.split(":")[0] === envHost.split(":")[0];
-}
-
 /** @public */
 export const make = Effect.gen(function* () {
   const sourceControlHost = yield* SourceControlHost.SourceControlHost;
   const environment = yield* HostProcess.Environment;
+  const envHost =
+    environment.GONGFENG_HOST === undefined
+      ? GONGFENG_PUBLIC_HOST
+      : normalizeGongfengHost(environment.GONGFENG_HOST);
+  const isAllowed = (host: string, extra: ReadonlySet<string>) =>
+    isDefaultGongfengHost(host) || extra.has(host) || host === envHost;
 
   const readSavedSettings = sourceControlHost.settings.getWithSecrets(definition.kind).pipe(
     Effect.map((settings) => ({
@@ -160,11 +137,8 @@ export const make = Effect.gen(function* () {
     Effect.map(({ saved }) => parseExtraHosts(saved.extraHosts)),
   );
 
-  const fromSettings = Effect.fn("GongfengCredentials.fromSettings")(function* (
-    host: string,
-    extra: ReadonlySet<string>,
-  ) {
-    if (!isAllowedWithExtra(host, extra, environment)) {
+  const fromSettings = Effect.fn("GongfengCredentials.fromSettings")(function* (host: string) {
+    if (host !== GONGFENG_PUBLIC_HOST) {
       return null;
     }
     const { saved, secretProviders } = yield* readSavedSettings;
@@ -184,12 +158,11 @@ export const make = Effect.gen(function* () {
   const lookupCached = Effect.fn("GongfengCredentials.lookup")(function* (
     host: string,
   ): Effect.fn.Return<GongfengCredential, GongfengCredentialUnavailableError> {
-    const extra = yield* readExtraHosts;
-    if (!isAllowedWithExtra(host, extra, environment)) {
-      return yield* new GongfengHostDisallowedError({ host });
+    const envTok = environment.GONGFENG_TOKEN?.trim();
+    if (envTok && envHost === null) {
+      return yield* new GongfengInvalidHostError({});
     }
-    const envTok = environmentToken(host, environment);
-    if (envTok !== null) {
+    if (envTok && host === envHost) {
       return yield* validateToken(host, envTok, "env");
     }
     return yield* new GongfengNotConfiguredError({ host });
@@ -202,24 +175,25 @@ export const make = Effect.gen(function* () {
 
   return GongfengCredentials.of({
     get: Effect.fn("GongfengCredentials.get")(function* (host) {
-      const normalized = normalizeHost(host);
+      const normalized = normalizeGongfengHost(host);
       const extra = yield* readExtraHosts;
-      if (!isAllowedWithExtra(normalized, extra, environment)) {
-        return yield* new GongfengHostDisallowedError({ host: normalized });
+      if (normalized === null || !isAllowed(normalized, extra)) {
+        return yield* new GongfengHostDisallowedError({ host });
       }
-      const saved = yield* fromSettings(normalized, extra);
+      const saved = yield* fromSettings(normalized);
       if (saved !== null) {
         return yield* validateToken(normalized, saved, "settings");
       }
       return yield* Cache.get(cache, normalized);
     }),
     invalidate: Effect.fn("GongfengCredentials.invalidate")(function (host) {
-      return Cache.invalidate(cache, normalizeHost(host));
+      return Cache.invalidate(cache, normalizeGongfengHost(host) ?? host);
     }),
     extraHosts: readExtraHosts,
     isAllowedHost: Effect.fn("GongfengCredentials.isAllowedHost")(function* (host) {
       const extra = yield* readExtraHosts;
-      return isAllowedWithExtra(host, extra, environment);
+      const normalized = normalizeGongfengHost(host);
+      return normalized !== null && isAllowed(normalized, extra);
     }),
   });
 });

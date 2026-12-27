@@ -40,29 +40,6 @@ const GongfengProjectRaw = Schema.Struct({
   ssh_url_to_repo: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
-export const GongfengMergeRequestSummaryRaw = Schema.Struct({
-  id: Schema.Number,
-  iid: Schema.Number,
-  title: Schema.String,
-  state: Schema.String,
-  source_branch: Schema.String,
-  target_branch: Schema.String,
-  source_commit: Schema.optional(Schema.NullOr(Schema.String)),
-  target_commit: Schema.optional(Schema.NullOr(Schema.String)),
-  base_commit: Schema.optional(Schema.NullOr(Schema.String)),
-  sha: Schema.optional(Schema.NullOr(Schema.String)),
-  web_url: Schema.optional(Schema.NullOr(Schema.String)),
-  work_in_progress: Schema.optional(Schema.NullOr(Schema.Boolean)),
-  draft: Schema.optional(Schema.NullOr(Schema.Boolean)),
-  created_at: Schema.optional(Schema.NullOr(Schema.String)),
-  updated_at: Schema.optional(Schema.NullOr(Schema.String)),
-  merged_at: Schema.optional(Schema.NullOr(Schema.String)),
-  closed_at: Schema.optional(Schema.NullOr(Schema.String)),
-  source_project_id: Schema.optional(Schema.NullOr(Schema.Number)),
-  target_project_id: Schema.optional(Schema.NullOr(Schema.Number)),
-});
-export type GongfengMergeRequestSummaryRaw = typeof GongfengMergeRequestSummaryRaw.Type;
-
 export function mapGongfengState(state: string): ChangeRequestState {
   const normalized = state.trim().toLowerCase();
   if (normalized === "merged") return "merged";
@@ -96,6 +73,7 @@ interface GongfengTarget {
 }
 
 function parseGongfengRemoteTarget(remoteUrl: string): GongfengTarget | null {
+  if (URL.parse(remoteUrl)?.protocol === "http:") return null;
   const host = parseGitRemoteHost(remoteUrl)?.host;
   const repository = SourceControlProvider.repositoryPathFromRemoteUrl(remoteUrl);
   if (!host || !repository) return null;
@@ -104,7 +82,7 @@ function parseGongfengRemoteTarget(remoteUrl: string): GongfengTarget | null {
 
 function toChangeRequest(
   target: GongfengTarget,
-  mr: GongfengMergeRequestSummaryRaw,
+  mr: GongfengApi.GongfengMergeRequestRaw,
 ): ChangeRequest {
   const headSha = mr.source_commit?.trim() || mr.sha?.trim() || undefined;
   const draft = isGongfengDraft(mr);
@@ -164,7 +142,7 @@ export const makeDiscovery = Effect.gen(function* () {
         Effect.map((extraHosts): SourceControlProviderInfo | null => {
           const parsed = parseGitRemoteHost(context.remoteUrl);
           if (!parsed) return null;
-          if (!extraHosts.has(parsed.host) && !extraHosts.has(parsed.hostname)) {
+          if (!extraHosts.has(parsed.host)) {
             return null;
           }
           return {
@@ -209,11 +187,11 @@ export const make = Effect.gen(function* () {
         .trim()
         .replace(/^\/+|\/+$/gu, "")
         .replace(/\.git$/iu, "");
-      if (trimmed.includes("/")) {
+      if (trimmed.includes("/") && !trimmed.includes("://")) {
         const remoteHost =
           input.host ??
           (input.context?.remoteUrl
-            ? parseGitRemoteHost(input.context.remoteUrl)?.host
+            ? (parseGongfengRemoteTarget(input.context.remoteUrl)?.host ?? "")
             : undefined) ??
           GONGFENG_PUBLIC_HOST;
         return { host: normalizeHost(remoteHost), repository: trimmed };
@@ -266,27 +244,13 @@ export const make = Effect.gen(function* () {
           "A Tencent Gongfeng merge request reference must be a number or merge request URL.",
         );
       }
-      const encoded = GongfengApi.encodeGongfengProjectPath(target.repository);
       const mr = yield* api
-        .json(
-          {
-            host: target.host,
-            operation: "getChangeRequest",
-            path: `/projects/${encoded}/merge_request/iid/${iid}`,
-          },
-          GongfengMergeRequestSummaryRaw,
-        )
+        .resolveMergeRequest({ ...target, iid, operation: "getChangeRequest" })
         .pipe(
           Effect.mapError((cause) =>
             providerError("getChangeRequest", input.cwd, cause.detail, cause),
           ),
         );
-      api.rememberMergeRequestGlobalId({
-        host: target.host,
-        repository: target.repository,
-        iid: mr.iid,
-        globalId: mr.id,
-      });
       return toChangeRequest(target, mr);
     },
   );
@@ -303,7 +267,7 @@ export const make = Effect.gen(function* () {
             : { ...identity, provider: definition.kind };
         }
         const extraHosts = yield* credentials.extraHosts;
-        if (!extraHosts.has(parsed.host) && !extraHosts.has(parsed.hostname)) {
+        if (!extraHosts.has(parsed.host)) {
           return identity;
         }
         const repoPath = SourceControlProvider.repositoryPathFromRemoteUrl(
@@ -346,7 +310,7 @@ export const make = Effect.gen(function* () {
               perPage: 100,
               maxPages: 3,
             },
-            GongfengMergeRequestSummaryRaw,
+            GongfengApi.GongfengMergeRequestRaw,
           )
           .pipe(
             Effect.mapError((cause) =>
@@ -355,12 +319,6 @@ export const make = Effect.gen(function* () {
           );
         const matched: Array<ChangeRequest> = [];
         for (const mr of page.items) {
-          api.rememberMergeRequestGlobalId({
-            host: target.host,
-            repository: target.repository,
-            iid: mr.iid,
-            globalId: mr.id,
-          });
           if (mr.source_branch !== branch) continue;
           matched.push(toChangeRequest(target, mr));
           if (matched.length >= limit) break;
@@ -404,19 +362,13 @@ export const make = Effect.gen(function* () {
                 ...(description.trim().length === 0 ? {} : { description }),
               },
             },
-            GongfengMergeRequestSummaryRaw,
+            GongfengApi.GongfengMergeRequestRaw,
           )
           .pipe(
             Effect.mapError((cause) =>
               providerError("createChangeRequest", input.cwd, cause.detail, cause),
             ),
           );
-        api.rememberMergeRequestGlobalId({
-          host: target.host,
-          repository: target.repository,
-          iid: created.iid,
-          globalId: created.id,
-        });
         return toChangeRequest(target, created);
       },
     ),

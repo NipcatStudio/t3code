@@ -64,55 +64,6 @@ const MAX_VIRTUAL_REPLY_HOPS = 16;
 const VIRTUAL_REPLY_RX = /^>\s*Replying to note #([A-Za-z0-9_-]{1,128})(?:\r?\n){1,2}/iu;
 const EPOCH_ISO = IsoDateTime.make("1970-01-01T00:00:00.000Z");
 
-const GongfengActorRaw = Schema.Struct({
-  id: Schema.optional(Schema.NullOr(Schema.Number)),
-  username: Schema.optional(Schema.NullOr(Schema.String)),
-  name: Schema.optional(Schema.NullOr(Schema.String)),
-  avatar_url: Schema.optional(Schema.NullOr(Schema.String)),
-});
-type GongfengActorRaw = typeof GongfengActorRaw.Type;
-
-const GongfengReviewerRaw = Schema.Struct({
-  id: Schema.optional(Schema.NullOr(Schema.Number)),
-  username: Schema.optional(Schema.NullOr(Schema.String)),
-  name: Schema.optional(Schema.NullOr(Schema.String)),
-  avatar_url: Schema.optional(Schema.NullOr(Schema.String)),
-  reviewer: Schema.optional(Schema.NullOr(GongfengActorRaw)),
-});
-type GongfengReviewerRaw = typeof GongfengReviewerRaw.Type;
-
-const GongfengMergeRequestRaw = Schema.Struct({
-  id: Schema.Number,
-  iid: Schema.Number,
-  title: Schema.String,
-  description: Schema.optional(Schema.NullOr(Schema.String)),
-  state: Schema.String,
-  source_branch: Schema.String,
-  target_branch: Schema.String,
-  source_commit: Schema.optional(Schema.NullOr(Schema.String)),
-  target_commit: Schema.optional(Schema.NullOr(Schema.String)),
-  base_commit: Schema.optional(Schema.NullOr(Schema.String)),
-  sha: Schema.optional(Schema.NullOr(Schema.String)),
-  merge_commit_sha: Schema.optional(Schema.NullOr(Schema.String)),
-  merge_status: Schema.optional(Schema.NullOr(Schema.String)),
-  work_in_progress: Schema.optional(Schema.NullOr(Schema.Boolean)),
-  draft: Schema.optional(Schema.NullOr(Schema.Boolean)),
-  web_url: Schema.optional(Schema.NullOr(Schema.String)),
-  created_at: Schema.optional(Schema.NullOr(Schema.String)),
-  updated_at: Schema.optional(Schema.NullOr(Schema.String)),
-  merged_at: Schema.optional(Schema.NullOr(Schema.String)),
-  closed_at: Schema.optional(Schema.NullOr(Schema.String)),
-  author: Schema.optional(Schema.NullOr(GongfengActorRaw)),
-  assignee: Schema.optional(Schema.NullOr(GongfengActorRaw)),
-  assignees: Schema.optional(Schema.NullOr(Schema.Array(GongfengActorRaw))),
-  reviewers: Schema.optional(Schema.NullOr(Schema.Array(GongfengReviewerRaw))),
-  labels: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
-  changes_count: Schema.optional(Schema.NullOr(Schema.Union([Schema.Number, Schema.String]))),
-  source_project_id: Schema.optional(Schema.NullOr(Schema.Number)),
-  target_project_id: Schema.optional(Schema.NullOr(Schema.Number)),
-});
-type GongfengMergeRequestRaw = typeof GongfengMergeRequestRaw.Type;
-
 const GongfengChangeEntryRaw = Schema.Struct({
   old_path: Schema.optional(Schema.NullOr(Schema.String)),
   new_path: Schema.optional(Schema.NullOr(Schema.String)),
@@ -134,7 +85,9 @@ const GongfengChangesResponseRaw = Schema.Struct({
   files_total: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 
+const MAX_FILE_BYTES = 1024 * 1024;
 const GongfengRepositoryFileRaw = Schema.Struct({
+  size: Schema.optional(Schema.NullOr(Schema.Number)),
   file_name: Schema.optional(Schema.NullOr(Schema.String)),
   file_path: Schema.optional(Schema.NullOr(Schema.String)),
   encoding: Schema.optional(Schema.NullOr(Schema.String)),
@@ -145,7 +98,7 @@ export interface GongfengRawNote {
   readonly id: string | number;
   readonly body?: string | null | undefined;
   readonly note?: string | null | undefined;
-  readonly author?: GongfengActorRaw | null | undefined;
+  readonly author?: GongfengApi.GongfengActorRaw | null | undefined;
   readonly created_at?: string | null | undefined;
   readonly updated_at?: string | null | undefined;
   readonly system?: boolean | null | undefined;
@@ -164,7 +117,7 @@ const GongfengRawNoteSchema: Schema.Codec<GongfengRawNote> = Schema.suspend(() =
     id: Schema.Union([Schema.String, Schema.Number]),
     body: Schema.optional(Schema.NullOr(Schema.String)),
     note: Schema.optional(Schema.NullOr(Schema.String)),
-    author: Schema.optional(Schema.NullOr(GongfengActorRaw)),
+    author: Schema.optional(Schema.NullOr(GongfengApi.GongfengActorRaw)),
     created_at: Schema.optional(Schema.NullOr(Schema.String)),
     updated_at: Schema.optional(Schema.NullOr(Schema.String)),
     system: Schema.optional(Schema.NullOr(Schema.Boolean)),
@@ -199,7 +152,7 @@ function safeIso(value: string | null | undefined): IsoDateTime {
   });
 }
 
-function toActor(raw: GongfengActorRaw | null | undefined): PullRequestActor | null {
+function toActor(raw: GongfengApi.GongfengActorRaw | null | undefined): PullRequestActor | null {
   if (!raw) return null;
   const login = raw.username?.trim() || raw.name?.trim();
   if (!login) return null;
@@ -210,10 +163,12 @@ function toActor(raw: GongfengActorRaw | null | undefined): PullRequestActor | n
   };
 }
 
-function extractReviewers(mr: GongfengMergeRequestRaw): ReadonlyArray<PullRequestActor> {
+function extractReviewers(
+  mr: GongfengApi.GongfengMergeRequestRaw,
+): ReadonlyArray<PullRequestActor> {
   const seen = new Set<string>();
   const result: Array<PullRequestActor> = [];
-  const push = (raw: GongfengActorRaw | null | undefined) => {
+  const push = (raw: GongfengApi.GongfengActorRaw | null | undefined) => {
     const actor = toActor(raw);
     if (!actor) return;
     const key = actor.login.toLowerCase();
@@ -277,7 +232,7 @@ function mapMergeability(status: string | null | undefined): PullRequestMergeabi
 
 function toProviderChangeRequest(
   input: Pick<ProviderRepositoryRef, "host" | "repository">,
-  mr: GongfengMergeRequestRaw,
+  mr: GongfengApi.GongfengMergeRequestRaw,
 ): ProviderChangeRequest {
   const reviewers = extractReviewers(mr);
   const createdAt = safeIso(mr.created_at ?? mr.updated_at);
@@ -492,13 +447,6 @@ function toThreadComment(note: GongfengRawNote, mrUrl: string): PullRequestThrea
   };
 }
 
-function decodeBase64Utf8(content: string, encoding: string | null | undefined): string {
-  if ((encoding ?? "base64").toLowerCase() === "base64") {
-    return Buffer.from(content.replace(/\s+/gu, ""), "base64").toString("utf8");
-  }
-  return content;
-}
-
 export interface GongfengPullRequestProviderExtras {
   readonly threadCapabilities: typeof threadCapabilities;
   readonly createReviewThread: (
@@ -540,24 +488,14 @@ export const make = Effect.gen(function* () {
     operation: string,
     input: ProviderRepositoryRef & { readonly number: number },
   ) {
-    const encoded = GongfengApi.encodeGongfengProjectPath(input.repository);
-    const mr = yield* api
-      .json(
-        {
-          host: input.host,
-          operation,
-          path: `/projects/${encoded}/merge_request/iid/${input.number}`,
-        },
-        GongfengMergeRequestRaw,
-      )
+    return yield* api
+      .resolveMergeRequest({
+        host: input.host,
+        repository: input.repository,
+        iid: input.number,
+        operation,
+      })
       .pipe(mapError(operation));
-    api.rememberMergeRequestGlobalId({
-      host: input.host,
-      repository: input.repository,
-      iid: mr.iid,
-      globalId: mr.id,
-    });
-    return mr;
   });
 
   const resolveGlobalId = (
@@ -609,9 +547,65 @@ export const make = Effect.gen(function* () {
       .pipe(mapError("comment"));
   });
 
+  const readThreads = Effect.fn("GongfengPullRequestProvider.readThreads")(function* (
+    input: ProviderRepositoryRef & { readonly number: number },
+  ) {
+    const globalId = yield* resolveGlobalId("getChangeRequestActivity", input);
+    const encoded = GongfengApi.encodeGongfengProjectPath(input.repository);
+
+    const paged = yield* api
+      .pages(
+        {
+          host: input.host,
+          operation: "getChangeRequestActivity",
+          path: `/projects/${encoded}/merge_request/${globalId}/comments`,
+          perPage: 100,
+          maxPages: 5,
+        },
+        GongfengRawNoteSchema,
+      )
+      .pipe(
+        Effect.catchIf(
+          (err) => err.status === 404 || err.status === 405,
+          () =>
+            api.pages(
+              {
+                host: input.host,
+                operation: "getChangeRequestActivity",
+                path: `/projects/${encoded}/merge_requests/${globalId}/notes`,
+                perPage: 100,
+                maxPages: 5,
+              },
+              GongfengRawNoteSchema,
+            ),
+        ),
+        mapError("getChangeRequestActivity"),
+      );
+
+    const threads = gongfengThreads(paged.items);
+
+    return { threads, truncated: paged.truncated };
+  });
+
+  const hasThread = Effect.fn("GongfengPullRequestProvider.hasThread")(function* (
+    input: ProviderRepositoryRef & { readonly number: number },
+    threadId: string,
+  ) {
+    const { threads } = yield* readThreads(input);
+    return threads.some(
+      (thread) =>
+        thread.id === threadId &&
+        (thread.notes.length > 1 ||
+          (thread.notes[0] !== undefined && parseLineAnchor(thread.notes[0]) !== null)),
+    );
+  });
+
   const replyToThread = Effect.fn("GongfengPullRequestProvider.replyToThread")(function* (
     input: Parameters<PullRequestProviderApi["replyToThread"]>[0],
   ) {
+    if (!input.threadVerified && !(yield* hasThread(input, input.threadId))) {
+      return yield* fail("replyToThread", "not-found", "Thread not found on this merge request.");
+    }
     const globalId = yield* resolveGlobalId("replyToThread", input);
     const encoded = GongfengApi.encodeGongfengProjectPath(input.repository);
     const wrapped = `> Replying to note #${input.threadId.trim()}\n\n${input.body}`;
@@ -637,6 +631,7 @@ export const make = Effect.gen(function* () {
         {
           host: input.host,
           operation: "getDiffFileContents",
+          maxResponseBytes: 2 * MAX_FILE_BYTES,
           path: `/projects/${encoded}/repository/files`,
           query: {
             ref: sha,
@@ -645,15 +640,19 @@ export const make = Effect.gen(function* () {
         },
         GongfengRepositoryFileRaw,
       )
-      .pipe(
-        Effect.catchIf(
-          (err) => err.status === 404,
-          () => Effect.succeed({ content: "", encoding: "text" }),
-        ),
-        mapError("getDiffFileContents"),
-      );
-    if (!file.content) return "";
-    return decodeBase64Utf8(file.content, file.encoding);
+      .pipe(mapError("getDiffFileContents"));
+    const tooLarge = fail(
+      "getDiffFileContents",
+      "failed",
+      "Tencent Gongfeng file exceeds the 1 MiB limit.",
+    );
+    if ((file.size ?? 0) > MAX_FILE_BYTES) return yield* tooLarge;
+    const content = file.content ?? "";
+    const base64 = (file.encoding ?? "base64").toLowerCase() === "base64";
+    const data = base64 ? content.replace(/\s+/gu, "") : content;
+    if (Buffer.byteLength(data, base64 ? "base64" : "utf8") > MAX_FILE_BYTES)
+      return yield* tooLarge;
+    return base64 ? Buffer.from(data, "base64").toString("utf8") : data;
   });
 
   const provider: PullRequestProviderApi & GongfengPullRequestProviderExtras = {
@@ -729,17 +728,11 @@ export const make = Effect.gen(function* () {
                 maxPages: 1,
                 startPage: currentPage,
               },
-              GongfengMergeRequestRaw,
+              GongfengApi.GongfengMergeRequestRaw,
             )
             .pipe(mapError("listChangeRequests"));
 
           for (const mr of paged.items) {
-            api.rememberMergeRequestGlobalId({
-              host: input.host,
-              repository: input.repository,
-              iid: mr.iid,
-              globalId: mr.id,
-            });
             const mapped = toProviderChangeRequest(input, mr);
             if (input.involvement === "authored") {
               const authorMatch =
@@ -891,40 +884,8 @@ export const make = Effect.gen(function* () {
 
     getChangeRequestActivity: Effect.fn("GongfengPullRequestProvider.getChangeRequestActivity")(
       function* (input) {
-        const globalId = yield* resolveGlobalId("getChangeRequestActivity", input);
-        const encoded = GongfengApi.encodeGongfengProjectPath(input.repository);
+        const { threads, truncated } = yield* readThreads(input);
         const mrUrl = `https://${input.host}/${input.repository}/merge_requests/${input.number}`;
-
-        const paged = yield* api
-          .pages(
-            {
-              host: input.host,
-              operation: "getChangeRequestActivity",
-              path: `/projects/${encoded}/merge_request/${globalId}/comments`,
-              perPage: 100,
-              maxPages: 5,
-            },
-            GongfengRawNoteSchema,
-          )
-          .pipe(
-            Effect.catchIf(
-              (err) => err.status === 404 || err.status === 405,
-              () =>
-                api.pages(
-                  {
-                    host: input.host,
-                    operation: "getChangeRequestActivity",
-                    path: `/projects/${encoded}/merge_requests/${globalId}/notes`,
-                    perPage: 100,
-                    maxPages: 5,
-                  },
-                  GongfengRawNoteSchema,
-                ),
-            ),
-            mapError("getChangeRequestActivity"),
-          );
-
-        const threads = gongfengThreads(paged.items);
         const comments: Array<PullRequestComment> = [];
         const reviewThreads: Array<PullRequestReviewThread> = [];
         const overviewThreads: Array<PullRequestOverviewThread> = [];
@@ -977,8 +938,8 @@ export const make = Effect.gen(function* () {
         return {
           comments,
           commentCount: NonNegativeInt.make(comments.length),
-          commentsTruncated: paged.truncated,
-          reviewThreadsTruncated: paged.truncated,
+          commentsTruncated: truncated,
+          reviewThreadsTruncated: truncated,
           reviewThreads,
           overviewThreads,
           commits: [],
@@ -996,7 +957,9 @@ export const make = Effect.gen(function* () {
           verdicts: ["comment"],
           requestReviewers: false,
           headSha: mr.source_commit?.trim() || mr.sha?.trim() || null,
-          ...(input.threadId !== undefined ? { threadVerified: true } : {}),
+          ...(input.threadId !== undefined
+            ? { threadVerified: yield* hasThread(input, input.threadId) }
+            : {}),
         };
       },
     ),
