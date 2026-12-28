@@ -1264,7 +1264,78 @@ export const OrcaHandoffOptionsRequest = Schema.Struct({
 });
 export type OrcaHandoffOptionsRequest = typeof OrcaHandoffOptionsRequest.Type;
 
-const OrcaHandoffPhase = Schema.Literals(["PREPARING", "SUBMITTED", "RECONCILING", "BLOCKED"]);
+export const OrcaHandoffPhase = Schema.Literals([
+  "PREPARING",
+  "SUBMITTED",
+  "RECONCILING",
+  "BLOCKED",
+  "ORCA_ACKNOWLEDGED",
+  "ORCA_ACTIVE",
+  "RETURN_READY",
+  "T3_ACTIVE",
+]);
+export const OrcaHandoffEvent = Schema.Struct({
+  id: Schema.Int,
+  kind: Schema.String,
+  byBot: Schema.Boolean,
+  text: Schema.String,
+});
+export const OrcaHandoffGitDelta = Schema.Struct({
+  head: Schema.String,
+  dirtyCount: Schema.NullOr(Schema.Int),
+  commitCount: Schema.NullOr(Schema.Int),
+  commits: Schema.Array(Schema.String),
+});
+export const OrcaHandoffStatusRequest = Schema.Struct({
+  threadId: ThreadId,
+  refresh: Schema.optionalKey(Schema.Boolean),
+});
+export type OrcaHandoffStatusRequest = typeof OrcaHandoffStatusRequest.Type;
+export const OrcaReturnBrief = Schema.Struct({
+  itemNumber: Schema.Int,
+  itemStatus: Schema.String,
+  baseline: Schema.String,
+  botSummary: Schema.NullOr(Schema.String),
+  latestComment: Schema.NullOr(Schema.String),
+  needsYou: Schema.Boolean,
+  dirtyCount: Schema.NullOr(Schema.Int),
+  originalWorktreePreserved: Schema.Literal(true),
+  orcaMayStillBeRunning: Schema.Literal(true),
+  returnRequest: Schema.Literals(["sent", "read_only"]),
+});
+export const OrcaHandoffStatusResponse = Schema.Union([
+  Schema.Struct({ handedOff: Schema.Literal(false) }),
+  Schema.Struct({
+    handedOff: Schema.Literal(true),
+    phase: OrcaHandoffPhase,
+    revision: Schema.Int,
+    botName: Schema.String,
+    lane: Schema.NullOr(Schema.String),
+    itemNumber: Schema.NullOr(Schema.Int),
+    itemStatus: Schema.NullOr(Schema.String),
+    failureCode: Schema.NullOr(Schema.String),
+    ackVerified: Schema.Boolean,
+    needsYou: Schema.Boolean,
+    offline: Schema.Boolean,
+    lastObservedAt: Schema.NullOr(Schema.String),
+    latestEvents: Schema.Array(OrcaHandoffEvent),
+    botSummary: Schema.NullOr(Schema.String),
+    git: Schema.NullOr(OrcaHandoffGitDelta),
+    partialSnapshot: Schema.Boolean,
+    returnBrief: Schema.NullOr(OrcaReturnBrief),
+    returnRequested: Schema.Boolean,
+    returnThreadId: Schema.NullOr(ThreadId),
+    exclusiveWriteAvailable: Schema.Literal(false),
+  }),
+]);
+export type OrcaHandoffStatusResponse = typeof OrcaHandoffStatusResponse.Type;
+export const OrcaHandoffReturnResponse = Schema.Struct({
+  threadId: ThreadId,
+  brief: OrcaReturnBrief,
+  exclusiveWriteAvailable: Schema.Literal(false),
+  resumed: Schema.Boolean,
+});
+export type OrcaHandoffReturnResponse = typeof OrcaHandoffReturnResponse.Type;
 export const OrcaHandoffOptionsResponse = Schema.Struct({
   partialSnapshot: Schema.Boolean,
   untrackedCount: NonNegativeInt,
@@ -1331,6 +1402,22 @@ export const OrcaHandoffExecuteResponse = Schema.Struct({
 export type OrcaHandoffExecuteResponse = typeof OrcaHandoffExecuteResponse.Type;
 
 class EnvironmentOrcaHandoffHttpApi extends HttpApiGroup.make("orcaHandoff")
+  .add(
+    HttpApiEndpoint.post("status", "/api/orca-handoff/status", {
+      headers: OptionalBearerHeaders,
+      payload: OrcaHandoffStatusRequest,
+      success: OrcaHandoffStatusResponse,
+      error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("returnToT3", "/api/orca-handoff/returnToT3", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({ threadId: ThreadId, revision: Schema.Int }),
+      success: OrcaHandoffReturnResponse,
+      error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
   .add(
     HttpApiEndpoint.post("options", "/api/orca-handoff/options", {
       headers: OptionalBearerHeaders,

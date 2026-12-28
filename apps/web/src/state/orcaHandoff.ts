@@ -1,3 +1,5 @@
+import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
 import { executeConnectedEnvironmentHttpRequest } from "@t3tools/client-runtime/state/environmentHttpAuth";
 import { createRuntimeCommand } from "@t3tools/client-runtime/state/runtime";
@@ -77,6 +79,62 @@ export const orcaHandoffExecuteCommand = createRuntimeCommand(connectionAtomRunt
               ...(input.note ? { note: input.note } : {}),
               ...(input.settle === undefined ? {} : { settle: input.settle }),
             },
+          }),
+      }),
+    );
+  }),
+});
+
+const fetchStatus = Effect.fn("orcaHandoff.status")(function* (
+  ref: ScopedThreadRef,
+  refresh: boolean,
+) {
+  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+  return yield* registry.run(
+    ref.environmentId,
+    executeConnectedEnvironmentHttpRequest({
+      group: "orcaHandoff",
+      method: "POST",
+      url: (urls) => urls.status(),
+      timeoutMs: 95000,
+      request: ({ client, headers }) =>
+        client.status({ headers, payload: { threadId: ref.threadId, refresh } }),
+    }),
+  );
+});
+
+export const orcaStatusAtom = Atom.family((key: string | null) =>
+  connectionAtomRuntime
+    .atom(
+      Effect.gen(function* () {
+        const ref = key === null ? null : parseScopedThreadKey(key);
+        return ref ? yield* fetchStatus(ref, false) : null;
+      }),
+    )
+    .pipe(Atom.withLabel("orca-handoff:status")),
+);
+
+export const refreshOrcaCommand = createRuntimeCommand(connectionAtomRuntime, {
+  label: "orcaHandoff.refresh",
+  execute: (ref: ScopedThreadRef) => fetchStatus(ref, true),
+});
+export const returnOrcaCommand = createRuntimeCommand(connectionAtomRuntime, {
+  label: "orcaHandoff.return",
+  execute: Effect.fn("orcaHandoff.return")(function* (
+    input: ScopedThreadRef & { revision: number },
+  ) {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    return yield* registry.run(
+      input.environmentId,
+      executeConnectedEnvironmentHttpRequest({
+        group: "orcaHandoff",
+        method: "POST",
+        url: (urls) => urls.returnToT3(),
+        timeoutMs: 300000,
+        request: ({ client, headers }) =>
+          client.returnToT3({
+            headers,
+            payload: { threadId: input.threadId, revision: input.revision },
           }),
       }),
     );

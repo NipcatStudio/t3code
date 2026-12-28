@@ -1,3 +1,4 @@
+import { useOrcaBotHandoffBanner } from "./chat/OrcaBotHandoffBanner";
 import {
   composerRequiresModifier,
   composerShortcutEmpty,
@@ -3208,8 +3209,10 @@ export default function ChatView(props: ChatViewProps) {
     messages,
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
+  const orca = useOrcaBotHandoffBanner(activeThreadShell, canOperateThread, canWriteSourceControl);
   const composerBannerItems = (() => {
     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
+    if (orca.item) handoffItems.push(orca.item);
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
       draftDefaultModelSelection ??
@@ -4580,6 +4583,7 @@ export default function ChatView(props: ChatViewProps) {
                                         ? gt`Workspace folder missing`
                                         : null) ??
                                       threadHandoffSendBlockReason(activeThreadShell, messages) ??
+                                      orca.sendBlockReason ??
                                       (isEnvironmentChanging
                                         ? gt`Preparing machine`
                                         : isRevertingCheckpoint

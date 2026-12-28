@@ -1,4 +1,10 @@
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  OrcaHandoffEvent,
+  OrcaHandoffGitDelta,
+  OrcaHandoffPhase,
+  OrcaReturnBrief,
+} from "@t3tools/contracts/environmentHttp";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -35,7 +41,21 @@ const RecordV1 = Schema.Struct({
   snapshotId: Schema.String,
   snapshotDigest: Schema.String,
   authority: Schema.Literal("T3"),
-  phase: Schema.Literals(["PREPARING", "SUBMITTED", "RECONCILING", "BLOCKED"]),
+  phase: OrcaHandoffPhase,
+  itemStatus: Schema.optionalKey(Schema.String),
+  lastObservedAt: Schema.optionalKey(Schema.String),
+  offline: Schema.optionalKey(Schema.Boolean),
+  ackVerified: Schema.optionalKey(Schema.Boolean),
+  ackEventId: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  needsYou: Schema.optionalKey(Schema.Boolean),
+  latestEvents: Schema.optionalKey(Schema.Array(OrcaHandoffEvent)),
+  botSummary: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  git: Schema.optionalKey(Schema.NullOr(OrcaHandoffGitDelta)),
+  partialSnapshot: Schema.optionalKey(Schema.Boolean),
+  returnRequestKey: Schema.optionalKey(Schema.String),
+  returnBrief: Schema.optionalKey(OrcaReturnBrief),
+  returnThreadId: Schema.optionalKey(ThreadId),
+  exclusiveWriteAvailable: Schema.optionalKey(Schema.Literal(false)),
   operationId: Schema.String,
   requestKey: Schema.String,
   operationDigest: Schema.String,
@@ -133,6 +153,14 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
     yield* atomic("records", row.handoffId, next);
     return next;
   }, lock.withPermits(1));
+  const originalSnapshot = Effect.fn("OrcaHandoff.original")(function* (row: HandoffRecordV1) {
+    const original = yield* decodeSnapshot(
+      yield* fs.readFileString(file("snapshots", row.snapshotId)),
+    );
+    if (digest(original) !== row.snapshotDigest)
+      return yield* handoffError("Handoff snapshot identity mismatch.");
+    return original;
+  });
   const prepare = Effect.fn("OrcaHandoff.prepare")(function* (
     threadId: ThreadId,
     prior: HandoffRecordV1 | null,
@@ -143,14 +171,12 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
       prior &&
       (retry ||
         (snapshot &&
-          prior.phase === "SUBMITTED" &&
+          ["SUBMITTED", "ORCA_ACKNOWLEDGED", "ORCA_ACTIVE"].includes(prior.phase) &&
           prior.operationDigest === materialDigest(snapshot)))
     ) {
-      const original = yield* decodeSnapshot(
-        yield* fs.readFileString(file("snapshots", prior.snapshotId)),
-      );
-      if (prior.sourceRef.threadId !== threadId || digest(original) !== prior.snapshotDigest)
-        return yield* handoffError("Handoff snapshot identity mismatch.");
+      if (prior.sourceRef.threadId !== threadId)
+        return yield* handoffError("Invalid source thread.");
+      const original = yield* originalSnapshot(prior);
       const record = yield* save({ ...prior, phase: "PREPARING", failureCode: null });
       return { record, snapshot: original, retry };
     }
@@ -170,6 +196,13 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
       snapshotId,
       snapshotDigest: digest(snapshot),
       authority: "T3",
+      exclusiveWriteAvailable: false,
+      partialSnapshot:
+        !snapshot.git.isGit ||
+        snapshot.git.dirty ||
+        snapshot.git.repositories.some(
+          (repo) => repo.dirty || !repo.initialized || repo.metadataMismatch,
+        ),
       phase: "PREPARING",
       operationId,
       requestKey: "t3:" + operationId,
@@ -183,5 +216,5 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
     });
     return { record, snapshot, retry: false };
   });
-  return { latest, prepare, save };
+  return { latest, prepare, save, originalSnapshot };
 });

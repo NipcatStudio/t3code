@@ -1,3 +1,4 @@
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
@@ -18,6 +19,7 @@ import {
   orcaBotHandoffDialog,
   orcaHandoffExecuteCommand,
   orcaHandoffOptionsAtom,
+  orcaStatusAtom,
 } from "~/state/orcaHandoff";
 import { threadEnvironment } from "~/state/threads";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
@@ -120,6 +122,7 @@ function OrcaBotHandoffDialog({
       revision: data.current?.revision ?? 0,
     }).then(async (result) => {
       refresh();
+      appAtomRegistry.refresh(orcaStatusAtom(scopedThreadKey(threadRef)));
       if (result._tag === "Failure") {
         setSubmitting(false);
         if (isAtomCommandInterrupted(result)) return;

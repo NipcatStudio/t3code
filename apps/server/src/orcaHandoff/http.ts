@@ -1,6 +1,8 @@
 import * as NodeOS from "node:os";
 import {
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthSourceControlWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
 } from "@t3tools/contracts/auth";
@@ -39,6 +41,8 @@ import {
   type SnapshotFacts,
   type TargetRef,
 } from "./OrcaHandoffSnapshot.ts";
+import { makeObservation } from "./OrcaHandoffObservation.ts";
+import { makeReturn, makeIsolation } from "./OrcaHandoffReturn.ts";
 import { makeStore, type HandoffRecordV1 } from "./OrcaHandoffStore.ts";
 
 const decodeRouting = Schema.decodeUnknownEffect(
@@ -160,7 +164,10 @@ export const makeBridge = Effect.gen(function* () {
       Effect.orDie,
     )).trim() || path.join(NodeOS.homedir(), ".orca", "tools", "t3-handoff", "t3_handoff.py");
   const call = Effect.fn("OrcaHandoff.bridge")(
-    function* (command: "bridge-options" | "submit-snapshot", input: unknown) {
+    function* (
+      command: "bridge-options" | "submit-snapshot" | "inspect-item" | "request-return",
+      input: unknown,
+    ) {
       if (!(yield* fs.exists(script)))
         return yield* handoffError("Local Orca handoff script not found.");
       const handle = yield* spawner.spawn(
@@ -204,7 +211,7 @@ export const makeBridge = Effect.gen(function* () {
       );
     return yield* decodeRouting(raw);
   });
-  return { routes, submit: (payload: unknown) => call("submit-snapshot", payload) };
+  return { routes, call, submit: (payload: unknown) => call("submit-snapshot", payload) };
 });
 
 export const makeService = Effect.gen(function* () {
@@ -214,6 +221,8 @@ export const makeService = Effect.gen(function* () {
   const bridge = yield* makeBridge;
   const orchestrator = yield* OrchestratorV2;
   const projections = yield* ProjectionStoreV2;
+  const observation = makeObservation(store, bridge.call);
+  const returnOne = makeReturn(store, observation, yield* makeIsolation);
   const busy = new Set<string>();
   const options = Effect.fn("OrcaHandoff.options")(function* (input: OrcaHandoffOptionsRequest) {
     const facts = yield* read(input.threadId, false);
@@ -272,6 +281,8 @@ export const makeService = Effect.gen(function* () {
     const started = yield* Clock.currentTimeMillis;
     const { threadId } = input;
     const prior = yield* store.latest(threadId);
+    if (prior?.returnRequestKey)
+      return yield* handoffError("Return already requested. Open or retry the isolated return.");
     const recovering = prior?.phase === "RECONCILING" || prior?.phase === "PREPARING";
     if (input.revision !== undefined && input.revision !== (prior?.revision ?? 0))
       return yield* handoffError("Handoff changed. Refresh before retrying.");
@@ -377,14 +388,28 @@ export const makeService = Effect.gen(function* () {
       settledDetail: input.settle && !settled ? "Thread was not settled." : null,
     } satisfies OrcaHandoffExecuteResponse;
   });
-  const execute = Effect.fn("OrcaHandoff.exclusive")(function* (input: OrcaHandoffExecuteRequest) {
-    if (busy.has(input.threadId)) return yield* handoffError("Handoff already in progress.");
-    busy.add(input.threadId);
-    return yield* executeOne(input).pipe(
-      Effect.ensuring(Effect.sync(() => busy.delete(input.threadId))),
-    );
-  });
-  return { options, execute };
+  function exclusive<A, E, I extends { threadId: string }>(
+    action: (input: I) => Effect.Effect<A, E>,
+  ) {
+    return Effect.fn("OrcaHandoff.exclusive")(function* (input: I) {
+      if (busy.has(input.threadId)) return yield* handoffError("Handoff already in progress.");
+      busy.add(input.threadId);
+      return yield* action(input).pipe(
+        Effect.ensuring(Effect.sync(() => busy.delete(input.threadId))),
+      );
+    });
+  }
+  const refresh = exclusive(
+    (input: { threadId: OrcaHandoffExecuteRequest["threadId"]; files: boolean }) =>
+      observation.status({ ...input, refresh: true }, input.files),
+  );
+  return {
+    options,
+    execute: exclusive(executeOne),
+    returnToT3: exclusive(returnOne),
+    refresh,
+    status: observation.status,
+  };
 });
 
 export const layer = HttpApiBuilder.group(
@@ -393,6 +418,33 @@ export const layer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const service = yield* makeService;
     return handlers
+      .handle(
+        "status",
+        Effect.fn("environment.orcaHandoff.status")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const files = session.scopes.has(AuthFilesystemReadScope);
+          return yield* (
+            args.payload.refresh
+              ? service.refresh({ threadId: args.payload.threadId, files })
+              : service.status(args.payload, files)
+          ).pipe(traceLocalHandlerWork, Effect.mapError(internal));
+        }),
+      )
+      .handle(
+        "returnToT3",
+        Effect.fn("environment.orcaHandoff.returnToT3")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireEnvironmentScope(AuthFilesystemReadScope);
+          yield* requireEnvironmentScope(AuthFilesystemWriteScope);
+          yield* requireEnvironmentScope(AuthSourceControlWriteScope);
+          return yield* service
+            .returnToT3(args.payload)
+            .pipe(traceLocalHandlerWork, Effect.mapError(internal));
+        }),
+      )
       .handle(
         "options",
         Effect.fn("environment.orcaHandoff.options")(function* (args) {
