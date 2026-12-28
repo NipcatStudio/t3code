@@ -4,7 +4,9 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, expect } from "@effect/vitest";
 import type { HandoffRecordV1 } from "./OrcaHandoffStore.ts";
-import { makeBridge, receiptUpdate, stdinRequest } from "./http.ts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { eligibleForHandoff, checkoutKind } from "./OrcaHandoffSnapshot.ts";
+import { matchesPending, makeBridge, receiptUpdate, stdinRequest } from "./http.ts";
 
 const row: HandoffRecordV1 = {
   schemaVersion: 1,
@@ -106,3 +108,63 @@ sys.exit(1)
     expect(raw).toEqual({ ok: false, phase: "RECONCILING", size: 100000, requestKey: "key" });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it("requires an explicit replay with the original bot, lane and note", () => {
+  const pending: HandoffRecordV1 = {
+    ...row,
+    pendingOperation: {
+      operationId: "op",
+      requestKey: "key",
+      materialDigest: "material",
+      snapshotId: "s",
+      snapshotDigest: "d",
+      stage: "prepared",
+      note: "note",
+      target: { ...row.targetRef, laneId: "1", laneSlug: "lane" },
+      expectedVersion: null,
+      writeMethod: null,
+      workspacePath: "/p",
+      worktreePath: "/p",
+      branch: null,
+      headSha: null,
+      partialSnapshot: true,
+    },
+  };
+  const input = { threadId: ThreadId.make("t"), retryOriginal: true, revision: 1 };
+  expect(matchesPending(pending, input)).toBe(true);
+  expect(matchesPending(pending, { ...input, bot: "b", lane: "lane", note: "note" })).toBe(true);
+  for (const update of [
+    { retryOriginal: false },
+    { note: "different" },
+    { bot: "other" },
+    { lane: "other" },
+  ]) {
+    expect(matchesPending(pending, { ...input, ...update })).toBe(false);
+  }
+});
+it("rejects moving, archived, restricted and provider-managed threads", () => {
+  const source = {
+    lineage: { relationshipToParent: null },
+    creationSource: "web",
+    archivedAt: null,
+  };
+  const eligible = (changes: Record<string, unknown>) =>
+    eligibleForHandoff({ ...source, ...changes } as Parameters<typeof eligibleForHandoff>[0]);
+  expect(eligible({})).toBe(true);
+  for (const change of [
+    { handoff: { state: "departing" } },
+    { handoff: { state: "departed" } },
+    { archivedAt: "past" },
+    { linkOrigin: { access: "approval-required" } },
+    { lineage: { relationshipToParent: "subagent" }, creationSource: "provider" },
+  ]) {
+    expect(eligible(change)).toBe(false);
+  }
+  expect(eligible({ linkOrigin: { access: "full-access" } })).toBe(true);
+});
+it("keeps main checkout identity and classifies managed worktrees only with evidence", () => {
+  expect(checkoutKind("main-checkout", true, true)).toBe("main-checkout");
+  expect(checkoutKind("external-worktree", true, false)).toBe("t3-managed");
+  expect(checkoutKind("external-worktree", false, true)).toBe("orca-managed");
+  expect(checkoutKind("external-worktree", false, false)).toBe("external-worktree");
+});

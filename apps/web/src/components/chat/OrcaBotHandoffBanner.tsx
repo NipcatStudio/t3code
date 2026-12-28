@@ -20,6 +20,9 @@ import { requestConfirmDialog } from "~/confirmDialog";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import {
   openOrcaBotHandoffDialog,
+  abandonOrcaCommand,
+  orcaUnlockAtom,
+  rememberedHandoff,
   orcaStatusAtom,
   refreshOrcaCommand,
   returnOrcaCommand,
@@ -29,7 +32,7 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
-import { orcaBannerState, recentProgress } from "./OrcaBotHandoffBanner.logic";
+import { orcaGuard, recentProgress } from "./OrcaBotHandoffBanner.logic";
 
 export function useOrcaBotHandoffBanner(
   shell: EnvironmentThreadShell | null | undefined,
@@ -39,20 +42,49 @@ export function useOrcaBotHandoffBanner(
   const gt = useGT();
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
-  const [unlocked, setUnlocked] = useState<string | null>(null);
+  const unlocked = useAtomValue(orcaUnlockAtom);
+  const setUnlocked = (token: string) => appAtomRegistry.set(orcaUnlockAtom, token);
   const ref = shell ? scopeThreadRef(shell.environmentId, shell.id) : null;
   const key = ref ? scopedThreadKey(ref) : null;
   const files = useEnvironmentScope(shell?.environmentId ?? null, AuthFilesystemReadScope);
   const write = useEnvironmentScope(shell?.environmentId ?? null, AuthFilesystemWriteScope);
   const atom = orcaStatusAtom(key);
   const result = useAtomValue(atom);
-  const view = orcaBannerState(
-    AsyncResult.getOrElse(result, () => null),
+  const view = orcaGuard(
+    AsyncResult.isSuccess(result) && !AsyncResult.isWaiting(result) ? result.value : null,
     key,
     unlocked,
+    key !== null && rememberedHandoff(key),
   );
   if (!view || !ref) return { item: null, sendBlockReason: null };
   const { status, locked, token, reconcile } = view;
+  const warning = gt`OrcaBot may still be writing. This composer guard cannot lock other processes. Use an isolated thread to avoid concurrent edits.`;
+  if (!status)
+    return {
+      sendBlockReason: locked ? warning : null,
+      item: {
+        id: "orca:" + key,
+        icon: <BotIcon />,
+        variant: "warning",
+        title: gt`Handoff status unavailable. Refresh before sending.`,
+        children: warning,
+        actions: (
+          <>
+            <Button
+              size="xs"
+              onClick={() => appAtomRegistry.refresh(atom)}
+            >{gt`Refresh status`}</Button>
+            {locked && canOperate ? (
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => setUnlocked(token)}
+              >{gt`Unlock this composer`}</Button>
+            ) : null}
+          </>
+        ),
+      },
+    };
   const phase = {
     PREPARING: gt`Preparing handoff`,
     SUBMITTED: gt`Delivered`,
@@ -65,7 +97,7 @@ export function useOrcaBotHandoffBanner(
   }[status.phase];
   const synced = status.lastObservedAt ? new Date(status.lastObservedAt).toLocaleString() : null;
   const progress = recentProgress(status);
-  const warning = gt`OrcaBot may still be writing. This composer guard cannot lock other processes. Use an isolated thread to avoid concurrent edits.`;
+
   const openThread = async (
     threadId: OrcaHandoffReturnResponse["threadId"],
     brief: OrcaHandoffReturnResponse["brief"] | null,
@@ -137,6 +169,31 @@ export function useOrcaBotHandoffBanner(
       setBusy(false);
     }
   };
+  const abandon = async () => {
+    if (
+      busy ||
+      !(await requestConfirmDialog(
+        gt`Discard the pending operation locally? This cannot cancel a request already sent to OrcaBot. Check the item first.`,
+      ))
+    )
+      return;
+    setBusy(true);
+    try {
+      const response = await runAtomCommand(appAtomRegistry, abandonOrcaCommand, {
+        ...ref,
+        revision: status.revision,
+      });
+      if (response._tag === "Failure" && !isAtomCommandInterrupted(response))
+        toastManager.add({
+          type: "error",
+          title: gt`OrcaBot request failed`,
+          description: String(squashAtomCommandFailure(response)),
+        });
+    } finally {
+      appAtomRegistry.refresh(atom);
+      setBusy(false);
+    }
+  };
   const labels = [
     status.botName,
     status.lane,
@@ -164,6 +221,19 @@ export function useOrcaBotHandoffBanner(
             disabled={busy}
             onClick={() => void run(false)}
           >{gt`Refresh status`}</Button>
+          {canOperate &&
+          files &&
+          (reconcile ||
+            (status.returnRequested &&
+              !status.returnThreadId &&
+              status.phase !== "RETURN_READY")) ? (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void abandon()}
+            >{gt`Discard pending operation`}</Button>
+          ) : null}
           {!status.returnRequested && canOperate && files ? (
             <Button
               size="xs"
@@ -195,6 +265,9 @@ export function useOrcaBotHandoffBanner(
                 >{gt`Unlock this composer`}</Button>
               ) : null}
             </div>
+          ) : null}
+          {status.itemNumber !== null && !status.ackVerified && !status.returnRequested ? (
+            <div>{gt`Delivered. Bridge 0.1.3 omits event authors, so automatic confirmation is unavailable.`}</div>
           ) : null}
           {status.failureCode ? <strong>{status.failureCode}</strong> : null}
           {status.partialSnapshot || status.git?.dirtyCount ? (

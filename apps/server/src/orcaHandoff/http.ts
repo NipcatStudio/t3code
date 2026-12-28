@@ -41,9 +41,15 @@ import {
   type SnapshotFacts,
   type TargetRef,
 } from "./OrcaHandoffSnapshot.ts";
-import { makeObservation } from "./OrcaHandoffObservation.ts";
+import { makeObservation, statusView, type Store } from "./OrcaHandoffObservation.ts";
 import { makeReturn, makeIsolation } from "./OrcaHandoffReturn.ts";
-import { makeStore, type HandoffRecordV1 } from "./OrcaHandoffStore.ts";
+import {
+  makeStore,
+  PreparedWrite,
+  alreadyConfirmed,
+  hasPending,
+  type HandoffRecordV1,
+} from "./OrcaHandoffStore.ts";
 
 const decodeRouting = Schema.decodeUnknownEffect(
   Schema.Struct({
@@ -132,9 +138,16 @@ export function receiptUpdate(
   return {
     ...row,
     phase: blocked ? "BLOCKED" : "RECONCILING",
+    pendingOperation: row.pendingOperation
+      ? { ...row.pendingOperation, stage: blocked ? "failed" : row.pendingOperation.stage }
+      : null,
+    lastAttemptError:
+      matches && typeof result.failureCode === "string" ? result.failureCode : "OUTCOME_UNKNOWN",
     timingsMs,
     itemUid: row.itemUid ?? (matches ? uid : null),
-    lastEventId: (matches ? eventId : null) ?? row.lastEventId,
+    lastEventId: row.lastConfirmed
+      ? row.lastEventId
+      : ((matches ? eventId : null) ?? row.lastEventId),
     failureCode:
       matches && typeof result.failureCode === "string" ? result.failureCode : "OUTCOME_UNKNOWN",
   };
@@ -149,10 +162,81 @@ export function stdinRequest(
   return {
     ...snapshot,
     snapshotDigest,
-    operation: { handoffId, operationId, requestKey, operationDigest, previous: confirmed, retry },
+    operation: {
+      handoffId,
+      operationId,
+      requestKey,
+      operationDigest,
+      previous: confirmed,
+      retry,
+      stage: record.pendingOperation?.stage,
+      preparedWrite: record.pendingOperation?.preparedWrite,
+    },
   };
 }
 
+export function matchesPending(row: HandoffRecordV1, input: OrcaHandoffExecuteRequest) {
+  const p = row.pendingOperation;
+  return (
+    !!p &&
+    input.retryOriginal === true &&
+    (input.bot === undefined || input.bot === p.target.botId || input.bot === p.target.botName) &&
+    (input.lane === undefined ||
+      input.lane === p.target.laneId ||
+      input.lane === p.target.laneSlug) &&
+    (input.note === undefined || input.note.trim() === p.note)
+  );
+}
+const decodeWrite = Schema.decodeUnknownEffect(PreparedWrite);
+export function makeDelivery<E>(
+  store: Store,
+  submit: (request: unknown) => Effect.Effect<Record<string, unknown>, E>,
+) {
+  return Effect.fn("OrcaHandoff.deliver")(function* (
+    record: HandoffRecordV1,
+    snapshot: Record<string, unknown>,
+  ) {
+    const pending = record.pendingOperation;
+    if (!pending || pending.stage === "failed")
+      return yield* handoffError("Missing pending operation.");
+    const retry = pending.stage === "sent_unknown";
+    const request = stdinRequest(snapshot, record, retry);
+    if (!retry) {
+      const preview = yield* submit({
+        ...request,
+        operation: { ...request.operation, prepareOnly: true },
+      }).pipe(Effect.orElseSucceed(() => ({}) as Record<string, unknown>));
+      if (preview.action !== "prepared") return { record, raw: preview };
+      const plan = yield* decodeWrite(preview.preparedWrite);
+      if (
+        plan.payload.requestKey !== pending.requestKey ||
+        plan.payload.botId !== pending.target.botId ||
+        (plan.writeMethod === "post_comment" &&
+          (!record.lastConfirmed ||
+            plan.expectedVersion === null ||
+            plan.expectedVersion !== plan.payload.expectedVersion ||
+            plan.payload.itemNumber !== record.lastConfirmed.itemNumber)) ||
+        (plan.writeMethod === "submit_intake" &&
+          (record.confirmed || (plan.payload.laneId ?? null) !== pending.target.laneId))
+      )
+        return yield* handoffError("Prepared write identity mismatch.");
+      record = yield* store.save({
+        ...record,
+        pendingOperation: {
+          ...pending,
+          stage: "sent_unknown",
+          writeMethod: plan.writeMethod,
+          expectedVersion: plan.expectedVersion,
+          preparedWrite: plan,
+        },
+      });
+    }
+    const raw = yield* submit(stdinRequest(snapshot, record, retry)).pipe(
+      Effect.orElseSucceed(() => ({}) as Record<string, unknown>),
+    );
+    return { record, raw };
+  });
+}
 export const makeBridge = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -223,7 +307,7 @@ export const makeService = Effect.gen(function* () {
   const projections = yield* ProjectionStoreV2;
   const observation = makeObservation(store, bridge.call);
   const returnOne = makeReturn(store, observation, yield* makeIsolation);
-  const busy = new Set<string>();
+  const deliver = makeDelivery(store, bridge.submit);
   const options = Effect.fn("OrcaHandoff.options")(function* (input: OrcaHandoffOptionsRequest) {
     const facts = yield* read(input.threadId, false);
     const row = yield* store.latest(input.threadId);
@@ -272,7 +356,8 @@ export const makeService = Effect.gen(function* () {
             failureCode: row.failureCode,
             botName: row.targetRef.botName,
             laneSlug: row.targetRef.laneSlug,
-            revision: row.revision,
+            revision: row.operationRevision ?? row.revision,
+            pendingNote: hasPending(row) ? (row.pendingOperation?.note ?? null) : null,
           }
         : null,
     } satisfies OrcaHandoffOptionsResponse;
@@ -283,11 +368,17 @@ export const makeService = Effect.gen(function* () {
     const prior = yield* store.latest(threadId);
     if (prior?.returnRequestKey)
       return yield* handoffError("Return already requested. Open or retry the isolated return.");
-    const recovering = prior?.phase === "RECONCILING" || prior?.phase === "PREPARING";
-    if (input.revision !== undefined && input.revision !== (prior?.revision ?? 0))
+    const recovering = !!prior && hasPending(prior);
+    if (recovering && !matchesPending(prior, input))
+      return yield* handoffError(
+        "Pending parameters differ. Retry the original handoff or abandon it.",
+      );
+    if (!recovering && input.retryOriginal)
+      return yield* handoffError("No original request to retry.");
+    if (input.revision !== (prior?.operationRevision ?? 0))
       return yield* handoffError("Handoff changed. Refresh before retrying.");
     const facts = yield* read(threadId, !recovering);
-    if (recovering && prior.sourceRef.projectId !== facts.sourceRef.projectId)
+    if (prior && prior.sourceRef.projectId !== facts.sourceRef.projectId)
       return yield* handoffError("Cannot replay a handoff from another project.");
     let target: TargetRef;
 
@@ -322,16 +413,61 @@ export const makeService = Effect.gen(function* () {
           settledDetail: null,
         } satisfies OrcaHandoffExecuteResponse;
     }
-    const { record, snapshot, retry } = yield* store.prepare(
-      threadId,
-      prior,
-      recovering ? null : { ...facts, targetRef: target, note: input.note?.trim() ?? "" },
-    );
+    const next = { ...facts, targetRef: target, note: input.note?.trim() ?? "" };
+    if (prior?.lastConfirmed && alreadyConfirmed(prior, next)) {
+      const base = prior.lastConfirmed;
+      yield* store.originalSnapshot({
+        ...prior,
+        snapshotId: base.snapshotId,
+        snapshotDigest: base.snapshotDigest,
+      });
+      const phase = prior.ackVerified
+        ? prior.itemStatus === "working"
+          ? "ORCA_ACTIVE"
+          : "ORCA_ACKNOWLEDGED"
+        : "SUBMITTED";
+      if (prior.phase === "BLOCKED" || prior.failureCode !== null || prior.lastAttemptError) {
+        yield* store.save({
+          ...prior,
+          phase,
+          failureCode: null,
+          lastAttemptError: null,
+          pendingOperation: null,
+          snapshotId: base.snapshotId,
+          snapshotDigest: base.snapshotDigest,
+          operationId: base.operationId,
+          requestKey: base.requestKey,
+          operationDigest: base.materialDigest,
+          targetRef: base.target,
+          partialSnapshot: base.partialSnapshot,
+        });
+      }
+      return {
+        ok: true,
+        phase,
+        failureCode: null,
+        detail: null,
+        reusedExisting: true,
+        action: "reuse",
+        handoffId: prior.handoffId,
+        itemNumber: base.itemNumber,
+        botName: base.target.botName,
+        laneSlug: base.target.laneSlug,
+        laneName: base.target.laneName,
+        handoffFile: "",
+        preTakeoverPatch: null,
+        writerState: facts.writerState.state,
+        settled: false,
+        settledDetail: null,
+      } satisfies OrcaHandoffExecuteResponse;
+    }
+    const {
+      record: initial,
+      snapshot,
+      retry,
+    } = yield* store.prepare(threadId, prior, recovering ? null : next);
     const prepared = yield* Clock.currentTimeMillis;
-    const request = stdinRequest(snapshot, record, retry);
-    const raw: Record<string, unknown> = yield* bridge
-      .submit(request)
-      .pipe(Effect.orElseSucceed(() => ({})));
+    const { record, raw } = yield* deliver(initial, snapshot);
     const done = yield* Clock.currentTimeMillis;
     const final = yield* store.save(
       receiptUpdate(record, raw, {
@@ -392,21 +528,28 @@ export const makeService = Effect.gen(function* () {
     action: (input: I) => Effect.Effect<A, E>,
   ) {
     return Effect.fn("OrcaHandoff.exclusive")(function* (input: I) {
-      if (busy.has(input.threadId)) return yield* handoffError("Handoff already in progress.");
-      busy.add(input.threadId);
-      return yield* action(input).pipe(
-        Effect.ensuring(Effect.sync(() => busy.delete(input.threadId))),
-      );
+      return yield* store.exclusive(input.threadId, action(input));
     });
   }
   const refresh = exclusive(
-    (input: { threadId: OrcaHandoffExecuteRequest["threadId"]; files: boolean }) =>
-      observation.status({ ...input, refresh: true }, input.files),
+    (input: {
+      threadId: OrcaHandoffExecuteRequest["threadId"];
+      files: boolean;
+      operate: boolean;
+    }) => observation.status({ ...input, refresh: true }, input.files, input.operate),
   );
   return {
     options,
     execute: exclusive(executeOne),
     returnToT3: exclusive(returnOne),
+    abandon: exclusive(
+      Effect.fn("OrcaHandoff.abandonOperation")(function* (input: {
+        threadId: OrcaHandoffExecuteRequest["threadId"];
+        revision: number;
+      }) {
+        return statusView(yield* store.abandon(input.threadId, input.revision), true);
+      }),
+    ),
     refresh,
     status: observation.status,
   };
@@ -419,15 +562,28 @@ export const layer = HttpApiBuilder.group(
     const service = yield* makeService;
     return handlers
       .handle(
+        "abandon",
+        Effect.fn("environment.orcaHandoff.abandon")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireEnvironmentScope(AuthFilesystemReadScope);
+          return yield* service
+            .abandon(args.payload)
+            .pipe(traceLocalHandlerWork, Effect.mapError(internal));
+        }),
+      )
+      .handle(
         "status",
         Effect.fn("environment.orcaHandoff.status")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           const files = session.scopes.has(AuthFilesystemReadScope);
+          const operate = session.scopes.has(AuthOrchestrationOperateScope);
           return yield* (
             args.payload.refresh
-              ? service.refresh({ threadId: args.payload.threadId, files })
-              : service.status(args.payload, files)
+              ? service.refresh({ threadId: args.payload.threadId, files, operate })
+              : service.status(args.payload, files, operate)
           ).pipe(traceLocalHandlerWork, Effect.mapError(internal));
         }),
       )

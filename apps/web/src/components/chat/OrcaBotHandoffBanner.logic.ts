@@ -14,7 +14,11 @@ export function orcaBannerState(
     token,
     reconcile,
     canReturn: !reconcile && status.itemNumber !== null,
-    locked: token !== unlocked && (status.itemNumber !== null || reconcile),
+    locked:
+      token !== unlocked &&
+      (status.itemNumber !== null ||
+        reconcile ||
+        status.failureCode === "confirmed_baseline_unavailable"),
   };
 }
 export function recentProgress(status: Pick<Present, "botSummary" | "latestEvents">) {
@@ -24,4 +28,23 @@ export function recentProgress(status: Pick<Present, "botSummary" | "latestEvent
       ?.text ??
     null
   );
+}
+
+export function orcaGuard(
+  status: OrcaHandoffStatusResponse | null,
+  key: string | null,
+  unlocked: string | null,
+  known: boolean,
+) {
+  const view = orcaBannerState(status, key, unlocked);
+  if (view || !known || key === null) return view;
+  const token = key + "\0unavailable";
+  return { token, locked: unlocked !== token, status: null, canReturn: false, reconcile: false };
+}
+
+export function blocksOrcaTurn(
+  guard: ReturnType<typeof orcaGuard>,
+  intent: "turn" | "answer" | "approval",
+) {
+  return intent === "turn" && guard?.locked === true;
 }

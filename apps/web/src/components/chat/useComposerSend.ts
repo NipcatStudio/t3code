@@ -140,6 +140,9 @@ import {
   retryAttachmentUpload,
   startAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { orcaStatusAtom, orcaUnlockAtom, rememberedHandoff } from "../../state/orcaHandoff";
+import { blocksOrcaTurn, orcaGuard } from "./OrcaBotHandoffBanner.logic";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import {
   countPreparingComposerImages,
@@ -554,6 +557,36 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
 
+    const approvalFeedbackTarget = pendingApprovalsRef.current.find(
+      (approval) =>
+        approval.supportsFeedback && approval.requestId === sendCtx?.shownPendingApprovalIds[0],
+    );
+    const orcaWarning = () =>
+      m(
+        msg(
+          "OrcaBot may still be writing. This composer guard cannot lock other processes. Use an isolated thread to avoid concurrent edits.",
+        ),
+      );
+    const blockedByOrca = (intent: "turn" | "approval" = "turn") => {
+      if (!isServerThread) return false;
+      const state = appAtomRegistry.get(orcaStatusAtom(routeThreadKey));
+      const guard = orcaGuard(
+        AsyncResult.isSuccess(state) && !AsyncResult.isWaiting(state) ? state.value : null,
+        routeThreadKey,
+        appAtomRegistry.get(orcaUnlockAtom),
+        rememberedHandoff(routeThreadKey),
+      );
+      return blocksOrcaTurn(guard, intent);
+    };
+    if (
+      blockedByOrca(
+        !directAnnotation && !startsSideChat && approvalFeedbackTarget ? "approval" : "turn",
+      )
+    ) {
+      toastManager.add({ type: "warning", title: orcaWarning() });
+      return;
+    }
+
     const notifyDirectAnnotationAttached = () => {
       if (!directAnnotation) return;
       toastManager.add(
@@ -772,6 +805,7 @@ export function useComposerSend(input: ComposerSendInput) {
         // `onSideChat` forks the thread on screen, which may have changed during the upload.
         if (currentRouteThreadKeyRef.current !== routeThreadKey) return false;
         const attachmentIds = boundAttachmentIds(attachments, snapshot.attachments);
+        if (blockedByOrca()) throw new Error(orcaWarning());
         return onSideChat({
           attachments,
           // In-place image edits retain the draft id but change the cached byte fingerprint.
@@ -847,10 +881,6 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const multipleModelSelections = sendCtx.multipleModelSelections;
-    const approvalFeedbackTarget = pendingApprovalsRef.current.find(
-      (approval) =>
-        approval.supportsFeedback && approval.requestId === sendCtx.shownPendingApprovalIds[0],
-    );
     const multipleModelBlock =
       multipleModelSelections === null
         ? null
@@ -1464,6 +1494,11 @@ export function useComposerSend(input: ComposerSendInput) {
         }
         return;
       }
+      if (blockedByOrca()) {
+        sendInFlightRef.current = false;
+        toastManager.add({ type: "warning", title: orcaWarning() });
+        return;
+      }
       const declined =
         !changedBeforeDecline &&
         !approvalResponding &&
@@ -1649,6 +1684,7 @@ export function useComposerSend(input: ComposerSendInput) {
         ? (planAdvanceToNextThread(scopeThreadRef(environmentId, threadIdForSend)) ??
           handleNewThreadInActiveProject)
         : null;
+    if (failure === null && blockedByOrca()) failure = AsyncResult.fail(new Error(orcaWarning()));
     if (failure === null && compactBeforeSend) {
       const compactResult = await startThreadTurn({
         environmentId,
@@ -1674,6 +1710,7 @@ export function useComposerSend(input: ComposerSendInput) {
 
     let backgroundDraftOpened = false;
     let turnStartSucceeded = false;
+    if (failure === null && blockedByOrca()) failure = AsyncResult.fail(new Error(orcaWarning()));
     if (failure === null && turnAttachmentsResult._tag === "Success") {
       const sendGroup = draftSendGroup(draftThread?.group, environmentId);
       const bootstrap =

@@ -20,6 +20,8 @@ import {
   orcaHandoffExecuteCommand,
   orcaHandoffOptionsAtom,
   orcaStatusAtom,
+  rememberHandoff,
+  orcaUnlockAtom,
 } from "~/state/orcaHandoff";
 import { threadEnvironment } from "~/state/threads";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
@@ -110,17 +112,36 @@ function OrcaBotHandoffDialog({
 
   const handleSubmit = () => {
     if (!data?.available || submitting) return;
+    if (recovering && note.trim() && note.trim() !== data.current?.pendingNote) {
+      toastManager.add({
+        type: "warning",
+        title: gt`Your note differs from the pending request. Close and reopen to retry the original.`,
+      });
+      return;
+    }
     setSubmitting(true);
     const trimmedNote = note.trim() || undefined;
     void runAtomCommand(appAtomRegistry, orcaHandoffExecuteCommand, {
       environmentId: threadRef.environmentId,
       threadId: threadRef.threadId,
-      ...(activeBotId ? { bot: activeBotId } : {}),
-      ...(activeLaneSlug ? { lane: activeLaneSlug } : {}),
-      ...(trimmedNote ? { note: trimmedNote } : {}),
+      ...(recovering
+        ? {
+            retryOriginal: true,
+            ...(pickedBot ? { bot: pickedBot } : {}),
+            ...(pickedLane ? { lane: pickedLane } : {}),
+          }
+        : {
+            ...(activeBotId ? { bot: activeBotId } : {}),
+            ...(activeLaneSlug ? { lane: activeLaneSlug } : {}),
+            ...(trimmedNote ? { note: trimmedNote } : {}),
+          }),
       settle: settleAfter && !recovering,
       revision: data.current?.revision ?? 0,
     }).then(async (result) => {
+      if (result._tag === "Failure" || result.value.ok || result.value.phase === "RECONCILING") {
+        rememberHandoff(scopedThreadKey(threadRef));
+        appAtomRegistry.set(orcaUnlockAtom, null);
+      }
       refresh();
       appAtomRegistry.refresh(orcaStatusAtom(scopedThreadKey(threadRef)));
       if (result._tag === "Failure") {
@@ -373,7 +394,7 @@ function OrcaBotHandoffDialog({
                     disabled={recovering}
                     id="orca-handoff-note"
                     rows={2}
-                    value={note}
+                    value={recovering ? (data.current?.pendingNote ?? "") : note}
                     onChange={(e) => setNote(e.target.value)}
                     placeholder={gt`e.g. Finish tests and follow through to MR merge`}
                     className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"

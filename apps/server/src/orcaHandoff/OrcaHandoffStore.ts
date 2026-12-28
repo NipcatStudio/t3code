@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
+import { lock } from "proper-lockfile";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { handoffError, encodeJson, digest, type HandoffSnapshotV1 } from "./OrcaHandoffSnapshot.ts";
 
@@ -30,10 +30,58 @@ const Confirmation = Schema.Struct({
   requestKey: Schema.String,
   lastEventId: Schema.NullOr(Schema.Number),
 });
+const SnapshotRef = Schema.Struct({
+  snapshotId: Schema.String,
+  snapshotDigest: Schema.String,
+  operationId: Schema.String,
+  requestKey: Schema.String,
+  materialDigest: Schema.String,
+  target: Target,
+  workspacePath: Schema.String,
+  worktreePath: Schema.String,
+  branch: Schema.NullOr(Schema.String),
+  headSha: Schema.NullOr(Schema.String),
+  partialSnapshot: Schema.Boolean,
+});
+const LastConfirmed = Schema.Struct({
+  ...SnapshotRef.fields,
+  itemUid: Schema.String,
+  itemNumber: Schema.Int,
+  itemVersion: Schema.NullOr(Schema.Int),
+  lastEventId: Schema.NullOr(Schema.Int),
+});
+export const PreparedWrite = Schema.Struct({
+  writeMethod: Schema.Literals(["submit_intake", "post_comment"]),
+  expectedVersion: Schema.NullOr(Schema.Int),
+  payload: Schema.Record(Schema.String, Schema.Unknown),
+});
+const PendingOperation = Schema.Struct({
+  ...SnapshotRef.fields,
+  note: Schema.String,
+  stage: Schema.Literals(["prepared", "sent_unknown", "failed"]),
+  writeMethod: Schema.NullOr(PreparedWrite.fields.writeMethod),
+  expectedVersion: Schema.NullOr(Schema.Int),
+  preparedWrite: Schema.optionalKey(PreparedWrite),
+});
+const legacySource = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    workspacePath: Schema.String,
+    note: Schema.String,
+    git: Schema.Struct({
+      worktreePath: Schema.String,
+      branch: Schema.NullOr(Schema.String),
+      headSha: Schema.NullOr(Schema.String),
+    }),
+  }),
+);
 const RecordV1 = Schema.Struct({
   schemaVersion: Schema.Literal(1),
   handoffId: Schema.String,
   revision: Schema.Int,
+  operationRevision: Schema.optionalKey(Schema.Int),
+  pendingOperation: Schema.optionalKey(Schema.NullOr(PendingOperation)),
+  lastConfirmed: Schema.optionalKey(Schema.NullOr(LastConfirmed)),
+  lastAttemptError: Schema.optionalKey(Schema.NullOr(Schema.String)),
   sourceRef: Schema.Struct({ threadId: Schema.String, projectId: Schema.String }),
   targetRef: Target,
   itemUid: Schema.NullOr(Schema.String),
@@ -67,6 +115,19 @@ const RecordV1 = Schema.Struct({
   confirmed: Schema.NullOr(Confirmation),
 });
 export type HandoffRecordV1 = typeof RecordV1.Type;
+export function hasPending(row: HandoffRecordV1 | null) {
+  return !!row?.pendingOperation && row.pendingOperation.stage !== "failed";
+}
+export function alreadyConfirmed(row: HandoffRecordV1 | null, snapshot: HandoffSnapshotV1) {
+  const base = row?.lastConfirmed;
+  return (
+    !!base &&
+    !hasPending(row) &&
+    base.target.botId === snapshot.targetRef.botId &&
+    base.target.laneId === snapshot.targetRef.laneId &&
+    base.materialDigest === materialDigest(snapshot)
+  );
+}
 const decodeRecord = Schema.decodeUnknownEffect(Schema.fromJsonString(RecordV1));
 const decodeSnapshot = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
@@ -108,7 +169,6 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
-  const lock = yield* Semaphore.make(1);
   const root = path.join(stateDir, "orca-handoff");
   const file = (kind: "snapshots" | "records", id: string) => path.join(root, kind, id + ".json");
   const atomic = Effect.fnUntraced(function* (
@@ -128,6 +188,35 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
         Effect.ensuring(fs.remove(tmp, { force: true }).pipe(Effect.ignore)),
       );
   });
+  const originalSnapshot = Effect.fn("OrcaHandoff.original")(function* (row: HandoffRecordV1) {
+    if (!/^[\da-f-]{36}$/.test(row.snapshotId))
+      return yield* handoffError("Invalid snapshot identity.");
+    const original = yield* decodeSnapshot(
+      yield* fs.readFileString(file("snapshots", row.snapshotId)),
+    );
+    if (digest(original) !== row.snapshotDigest)
+      return yield* handoffError("Handoff snapshot identity mismatch.");
+    return original;
+  });
+  const withLock = Effect.fn("OrcaHandoff.withLock")(function* <A, E>(
+    id: string,
+    kind: "record" | "operation",
+    effect: Effect.Effect<A, E>,
+  ) {
+    const dir = path.join(root, "locks");
+    yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
+    return yield* Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () => lock(path.join(dir, id + "." + kind), { realpath: false, stale: 30000 }),
+        catch: () => handoffError("Handoff is busy. Refresh before retrying."),
+      }),
+      () => effect,
+      (release) => Effect.promise(() => release().catch(() => undefined)),
+    );
+  });
+  function exclusive<A, E>(threadId: string, action: Effect.Effect<A, E>) {
+    return withLock(digest(threadId), "operation", action);
+  }
   const latest = Effect.fn("OrcaHandoff.latest")(function* (threadId: string) {
     const id = digest(threadId);
     const dest = file("records", id);
@@ -139,43 +228,146 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
       !/^[\da-f-]{36}$/.test(row.snapshotId)
     )
       return yield* handoffError("Invalid handoff identity.");
-    return row;
+    if (row.operationRevision !== undefined) return row;
+    // Old records only identify a confirmed snapshot when its operation still matches.
+    const saved = yield* legacySource(yield* originalSnapshot(row));
+    const ref = {
+      snapshotId: row.snapshotId,
+      snapshotDigest: row.snapshotDigest,
+      operationId: row.operationId,
+      requestKey: row.requestKey,
+      materialDigest: row.operationDigest,
+      target: row.targetRef,
+      workspacePath: saved.workspacePath,
+      worktreePath: saved.git.worktreePath,
+      branch: saved.git.branch,
+      headSha: saved.git.headSha,
+      partialSnapshot: row.partialSnapshot ?? true,
+    };
+    const frozen =
+      row.confirmed?.requestKey === row.requestKey &&
+      row.confirmed.operationDigest === row.operationDigest &&
+      row.itemUid === row.confirmed.itemUid &&
+      row.itemNumber !== null
+        ? {
+            ...ref,
+            itemUid: row.itemUid,
+            itemNumber: row.itemNumber,
+            itemVersion: row.itemVersion,
+            lastEventId: row.confirmed.lastEventId,
+          }
+        : null;
+    const pending = row.phase === "PREPARING" || row.phase === "RECONCILING";
+    return {
+      ...row,
+      operationRevision: row.revision,
+      lastConfirmed: frozen,
+      ...(row.confirmed && !frozen ? { lastAttemptError: "confirmed_baseline_unavailable" } : {}),
+      pendingOperation: pending
+        ? {
+            ...ref,
+            note: saved.note,
+            stage: "sent_unknown" as const,
+            writeMethod: null,
+            expectedVersion: null,
+          }
+        : null,
+    } satisfies HandoffRecordV1;
   });
-  const save = Effect.fn("OrcaHandoff.save")(function* (row: HandoffRecordV1) {
+  const saveUnlocked = Effect.fn("OrcaHandoff.save")(function* (
+    row: HandoffRecordV1,
+    cacheOnly = false,
+  ) {
     const previous = yield* latest(row.sourceRef.threadId);
-    if ((previous?.revision ?? 0) !== row.revision)
+    if (
+      digest(row.sourceRef.threadId) !== row.handoffId ||
+      (previous?.revision ?? 0) !== row.revision
+    )
       return yield* handoffError("Stale handoff revision. Refresh before retrying.");
-    const next = {
+    const pending = row.pendingOperation;
+    const success =
+      !cacheOnly &&
+      row.phase === "SUBMITTED" &&
+      pending &&
+      pending.stage !== "failed" &&
+      row.confirmed?.operationDigest === pending.materialDigest &&
+      row.confirmed.requestKey === pending.requestKey &&
+      row.confirmed.itemUid === row.itemUid &&
+      row.confirmed.botId === pending.target.botId &&
+      row.confirmed.laneId === pending.target.laneId &&
+      row.itemUid &&
+      row.itemNumber;
+    const next: HandoffRecordV1 = {
       ...row,
       revision: row.revision + 1,
+      operationRevision: (previous?.operationRevision ?? 0) + (cacheOnly ? 0 : 1),
       updatedAt: DateTime.formatIso(yield* DateTime.now),
     };
+    if (success && pending && row.itemUid && row.itemNumber) {
+      const {
+        stage: _stage,
+        note: _note,
+        writeMethod: _method,
+        expectedVersion: _version,
+        preparedWrite: _plan,
+        ...ref
+      } = pending;
+      const frozen = {
+        ...ref,
+        itemUid: row.itemUid,
+        itemNumber: row.itemNumber,
+        itemVersion: row.itemVersion,
+        lastEventId: row.lastEventId,
+      };
+      const {
+        ackEventId: _ack,
+        ackVerified: _verified,
+        itemStatus: _status,
+        lastObservedAt: _at,
+        needsYou: _needs,
+        latestEvents: _events,
+        botSummary: _summary,
+        git: _git,
+        offline: _offline,
+        ...fresh
+      } = next;
+      const completed: HandoffRecordV1 = {
+        ...fresh,
+        lastConfirmed: frozen,
+        pendingOperation: null,
+        lastAttemptError: null,
+      };
+      yield* atomic("records", row.handoffId, completed);
+      return completed;
+    }
     yield* atomic("records", row.handoffId, next);
     return next;
-  }, lock.withPermits(1));
-  const originalSnapshot = Effect.fn("OrcaHandoff.original")(function* (row: HandoffRecordV1) {
-    const original = yield* decodeSnapshot(
-      yield* fs.readFileString(file("snapshots", row.snapshotId)),
-    );
-    if (digest(original) !== row.snapshotDigest)
-      return yield* handoffError("Handoff snapshot identity mismatch.");
-    return original;
   });
+  const save = (row: HandoffRecordV1, cacheOnly = false) =>
+    withLock(row.handoffId, "record", saveUnlocked(row, cacheOnly));
   const prepare = Effect.fn("OrcaHandoff.prepare")(function* (
     threadId: ThreadId,
     prior: HandoffRecordV1 | null,
     snapshot: HandoffSnapshotV1 | null,
   ) {
-    const retry = prior?.phase === "RECONCILING" || prior?.phase === "PREPARING";
-    if (
-      prior &&
-      (retry ||
-        (snapshot &&
-          ["SUBMITTED", "ORCA_ACKNOWLEDGED", "ORCA_ACTIVE"].includes(prior.phase) &&
-          prior.operationDigest === materialDigest(snapshot)))
-    ) {
+    const retry = hasPending(prior);
+    if (prior && retry) {
       if (prior.sourceRef.threadId !== threadId)
         return yield* handoffError("Invalid source thread.");
+      if (snapshot && materialDigest(snapshot) !== prior.pendingOperation?.materialDigest)
+        return yield* handoffError("Cannot replace a pending handoff.");
+      const pending = prior.pendingOperation;
+      if (
+        !pending ||
+        pending.snapshotId !== prior.snapshotId ||
+        pending.snapshotDigest !== prior.snapshotDigest ||
+        pending.operationId !== prior.operationId ||
+        pending.requestKey !== prior.requestKey ||
+        pending.materialDigest !== prior.operationDigest ||
+        pending.target.botId !== prior.targetRef.botId ||
+        pending.target.laneId !== prior.targetRef.laneId
+      )
+        return yield* handoffError("Pending operation identity mismatch.");
       const original = yield* originalSnapshot(prior);
       const record = yield* save({ ...prior, phase: "PREPARING", failureCode: null });
       return { record, snapshot: original, retry };
@@ -185,7 +377,34 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
     const operationId = yield* random.uuidV4();
     const snapshotId = yield* random.uuidV4();
     yield* atomic("snapshots", snapshotId, snapshot);
+    const partialSnapshot =
+      !snapshot.git.isGit ||
+      snapshot.git.dirty ||
+      snapshot.git.repositories.some(
+        (repo) => repo.dirty || !repo.initialized || repo.metadataMismatch,
+      );
+    const snapshotDigest = digest(snapshot);
+    const operationDigest = materialDigest(snapshot);
     const record = yield* save({
+      ...prior,
+      lastConfirmed: prior?.lastConfirmed ?? null,
+      pendingOperation: {
+        stage: "prepared",
+        operationId,
+        requestKey: "t3:" + operationId,
+        snapshotId,
+        snapshotDigest,
+        materialDigest: operationDigest,
+        note: snapshot.note,
+        target: snapshot.targetRef,
+        writeMethod: null,
+        expectedVersion: null,
+        workspacePath: snapshot.workspacePath,
+        worktreePath: snapshot.git.worktreePath,
+        branch: snapshot.git.branch,
+        headSha: snapshot.git.headSha,
+        partialSnapshot,
+      },
       schemaVersion: 1,
       handoffId: digest(threadId),
       revision: prior?.revision ?? 0,
@@ -194,19 +413,14 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
       itemUid: prior?.confirmed?.itemUid ?? null,
       itemNumber: prior?.itemNumber ?? null,
       snapshotId,
-      snapshotDigest: digest(snapshot),
+      snapshotDigest,
       authority: "T3",
       exclusiveWriteAvailable: false,
-      partialSnapshot:
-        !snapshot.git.isGit ||
-        snapshot.git.dirty ||
-        snapshot.git.repositories.some(
-          (repo) => repo.dirty || !repo.initialized || repo.metadataMismatch,
-        ),
+      partialSnapshot,
       phase: "PREPARING",
       operationId,
       requestKey: "t3:" + operationId,
-      operationDigest: materialDigest(snapshot),
+      operationDigest,
       itemVersion: prior?.itemVersion ?? null,
       lastEventId: prior?.lastEventId ?? null,
       failureCode: null,
@@ -216,5 +430,40 @@ export const makeStore = Effect.fn("OrcaHandoff.store")(function* (stateDir: str
     });
     return { record, snapshot, retry: false };
   });
-  return { latest, prepare, save, originalSnapshot };
+  const abandon = Effect.fn("OrcaHandoff.abandon")(function* (
+    threadId: ThreadId,
+    revision: number,
+  ) {
+    const row = yield* latest(threadId);
+    if (
+      !row ||
+      revision !== row.operationRevision ||
+      row.returnThreadId ||
+      row.returnBrief ||
+      (!row.returnRequestKey && !hasPending(row))
+    )
+      return yield* handoffError("No matching pending operation.");
+    const { returnRequestKey: _key, ...rest } = row;
+    const base = row.lastConfirmed;
+    return yield* save({
+      ...rest,
+      pendingOperation: null,
+      phase: base ? "SUBMITTED" : "BLOCKED",
+      failureCode: "abandoned",
+      lastAttemptError: "abandoned",
+      ...(base
+        ? {
+            snapshotId: base.snapshotId,
+            snapshotDigest: base.snapshotDigest,
+            operationId: base.operationId,
+            requestKey: base.requestKey,
+            operationDigest: base.materialDigest,
+            targetRef: base.target,
+            itemUid: base.itemUid,
+            itemNumber: base.itemNumber,
+          }
+        : {}),
+    });
+  });
+  return { latest, prepare, save, originalSnapshot, exclusive, abandon };
 });

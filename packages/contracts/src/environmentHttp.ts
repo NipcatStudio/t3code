@@ -1348,6 +1348,7 @@ export const OrcaHandoffOptionsResponse = Schema.Struct({
       botName: Schema.String,
       laneSlug: Schema.NullOr(Schema.String),
       revision: NonNegativeInt,
+      pendingNote: Schema.NullOr(Schema.String),
     }),
   ),
   available: Schema.Boolean,
@@ -1372,7 +1373,8 @@ export const OrcaHandoffOptionsResponse = Schema.Struct({
 export type OrcaHandoffOptionsResponse = typeof OrcaHandoffOptionsResponse.Type;
 
 export const OrcaHandoffExecuteRequest = Schema.Struct({
-  revision: Schema.optionalKey(NonNegativeInt),
+  revision: NonNegativeInt,
+  retryOriginal: Schema.optionalKey(Schema.Boolean),
   threadId: ThreadId,
   bot: Schema.optionalKey(Schema.String),
   lane: Schema.optionalKey(Schema.String),
@@ -1402,6 +1404,14 @@ export const OrcaHandoffExecuteResponse = Schema.Struct({
 export type OrcaHandoffExecuteResponse = typeof OrcaHandoffExecuteResponse.Type;
 
 class EnvironmentOrcaHandoffHttpApi extends HttpApiGroup.make("orcaHandoff")
+  .add(
+    HttpApiEndpoint.post("abandon", "/api/orca-handoff/abandon", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({ threadId: ThreadId, revision: NonNegativeInt }),
+      success: OrcaHandoffStatusResponse,
+      error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
   .add(
     HttpApiEndpoint.post("status", "/api/orca-handoff/status", {
       headers: OptionalBearerHeaders,

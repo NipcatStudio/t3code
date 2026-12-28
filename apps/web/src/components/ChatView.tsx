@@ -4583,7 +4583,10 @@ export default function ChatView(props: ChatViewProps) {
                                         ? gt`Workspace folder missing`
                                         : null) ??
                                       threadHandoffSendBlockReason(activeThreadShell, messages) ??
-                                      orca.sendBlockReason ??
+                                      (activePendingUserInput ||
+                                      activePendingApproval?.supportsFeedback
+                                        ? null
+                                        : orca.sendBlockReason) ??
                                       (isEnvironmentChanging
                                         ? gt`Preparing machine`
                                         : isRevertingCheckpoint

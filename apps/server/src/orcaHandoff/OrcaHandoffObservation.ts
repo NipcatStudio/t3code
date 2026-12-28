@@ -35,26 +35,37 @@ const decodeObservation = Schema.decodeUnknownEffect(
     returnRequest: Schema.optionalKey(Schema.Literals(["sent", "read_only"])),
   }),
 );
-export function statusView(row: HandoffRecordV1 | null, files: boolean): OrcaHandoffStatusResponse {
+export function statusView(
+  row: HandoffRecordV1 | null,
+  files: boolean,
+  operate = true,
+): OrcaHandoffStatusResponse {
   if (!row) return { handedOff: false };
+  const confirmed = row.lastConfirmed;
+  const target = confirmed?.target ?? row.targetRef;
   return {
     handedOff: true,
     phase: row.phase,
-    revision: row.revision,
-    botName: row.targetRef.botName,
-    lane: row.targetRef.laneName ?? row.targetRef.laneSlug,
-    itemNumber: row.itemNumber,
+    revision: row.operationRevision ?? row.revision,
+    botName: target.botName,
+    lane: target.laneName ?? target.laneSlug,
+    itemNumber: confirmed?.itemNumber ?? null,
     itemStatus: row.itemStatus ?? null,
-    failureCode: row.failureCode,
+    failureCode:
+      !confirmed && row.confirmed
+        ? "confirmed_baseline_unavailable"
+        : (row.failureCode ?? row.lastAttemptError ?? null),
     ackVerified: row.ackVerified ?? false,
     needsYou: row.needsYou ?? false,
     offline: row.offline ?? false,
     lastObservedAt: row.lastObservedAt ?? null,
-    latestEvents: row.latestEvents ?? [],
-    botSummary: row.botSummary ?? null,
-    git: files ? (row.git ?? null) : null,
-    partialSnapshot: row.partialSnapshot ?? true,
-    returnBrief: files && row.returnThreadId ? (row.returnBrief ?? null) : null,
+    latestEvents: operate
+      ? (row.latestEvents ?? [])
+      : (row.latestEvents ?? []).map((e) => ({ ...e, text: "" })),
+    botSummary: operate ? (row.botSummary ?? null) : null,
+    git: files && row.git ? { ...row.git, commits: operate ? row.git.commits : [] } : null,
+    partialSnapshot: confirmed?.partialSnapshot ?? true,
+    returnBrief: operate && files && row.returnThreadId ? (row.returnBrief ?? null) : null,
     returnRequested: !!row.returnRequestKey,
     returnThreadId: row.returnThreadId ?? null,
     exclusiveWriteAvailable: false,
@@ -68,43 +79,69 @@ export function makeObservation<E>(
   call: (command: Command, input: unknown) => Effect.Effect<Record<string, unknown>, E>,
 ) {
   const source = Effect.fn("OrcaHandoff.source")(function* (row: HandoffRecordV1) {
-    const { git } = yield* decodeSource(yield* store.originalSnapshot(row));
+    const base = row.lastConfirmed;
+    if (!base) return yield* handoffError("Missing confirmed handoff.");
+    const { git } = yield* decodeSource(
+      yield* store.originalSnapshot({
+        ...row,
+        snapshotId: base.snapshotId,
+        snapshotDigest: base.snapshotDigest,
+      }),
+    );
+    if (git.headSha !== base.headSha || git.worktreePath !== base.worktreePath)
+      return yield* handoffError("Confirmed baseline mismatch.");
     return git;
   });
   const observe = Effect.fn("OrcaHandoff.observe")(function* (
     row: HandoffRecordV1,
     command: Command,
     files: boolean,
+    preflight = false,
+    firstReturn = false,
   ) {
+    const confirmed = row.lastConfirmed;
+    if (!confirmed) return yield* handoffError("Missing confirmed handoff.");
     const started = yield* Clock.currentTimeMillis;
     const git = files ? yield* source(row) : null;
     const raw = yield* call(command, {
-      botId: row.targetRef.botId,
-      laneId: row.targetRef.laneId,
-      itemUid: row.itemUid,
-      itemNumber: row.itemNumber,
+      botId: confirmed.target.botId,
+      laneId: confirmed.target.laneId,
+      itemUid: confirmed.itemUid,
+      itemNumber: confirmed.itemNumber,
       handoffId: row.handoffId,
-      operationId: row.operationId,
-      snapshotDigest: row.snapshotDigest,
+      operationId: confirmed.operationId,
+      snapshotDigest: confirmed.snapshotDigest,
       minVersion: row.itemVersion,
       minEventId: row.lastEventId,
-      submittedEventId: row.confirmed?.lastEventId ?? null,
+      submittedEventId: confirmed.lastEventId ?? null,
       ...(git ? { worktree: git.worktreePath, baseHead: git.headSha } : {}),
       ...(command === "request-return"
         ? { requestKey: row.returnRequestKey, requireBaseline: true }
         : {}),
     }).pipe(Effect.orElseSucceed(() => ({ offline: true }) as Record<string, unknown>));
     const timingsMs = { ...row.timingsMs, [command]: (yield* Clock.currentTimeMillis) - started };
-    if (raw.offline === true) return yield* store.save({ ...row, offline: true, timingsMs });
+    if (preflight && raw.offline === true)
+      return yield* handoffError("Orca is offline. Cannot verify return baseline.");
+    if (raw.offline === true && !(firstReturn && raw.writeAttempted === false))
+      return yield* store.save({ ...row, offline: true, timingsMs }, true);
+    if (
+      firstReturn &&
+      command === "request-return" &&
+      raw.writeAttempted === false &&
+      raw.ok === false
+    ) {
+      const { returnRequestKey: _key, ...rest } = row;
+      yield* store.save({ ...rest, lastAttemptError: "return_preflight_failed", timingsMs });
+    }
     if (raw.ok === false)
       return yield* handoffError(
         "Orca observation or Git baseline could not be verified. Refresh the item before retrying.",
       );
     const result = yield* decodeObservation(raw);
     if (
-      result.botId !== row.targetRef.botId ||
-      result.itemUid !== row.itemUid ||
-      result.itemNumber !== row.itemNumber ||
+      result.botId !== confirmed.target.botId ||
+      result.itemUid !== confirmed.itemUid ||
+      result.itemNumber !== confirmed.itemNumber ||
       result.itemVersion < (row.itemVersion ?? 0) ||
       result.lastEventId < (row.lastEventId ?? 0)
     )
@@ -112,7 +149,7 @@ export function makeObservation<E>(
     const ackEventId =
       result.ackVerified &&
       result.ackEventId !== null &&
-      result.ackEventId > (row.confirmed?.lastEventId ?? 0) &&
+      result.ackEventId > (confirmed.lastEventId ?? 0) &&
       result.ackEventId <= result.lastEventId
         ? result.ackEventId
         : (row.ackEventId ?? null);
@@ -138,7 +175,16 @@ export function makeObservation<E>(
       offline: false,
       timingsMs,
     };
-    if (command === "inspect-item") return yield* store.save(next);
+    if (preflight) {
+      if (
+        !result.git ||
+        result.git.commitCount === null ||
+        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(result.git.head)
+      )
+        return yield* handoffError("No verified Git baseline for isolated return.");
+      return next;
+    }
+    if (command === "inspect-item") return yield* store.save(next, true);
     if (
       !result.returnRequest ||
       !result.git ||
@@ -164,6 +210,8 @@ export function makeObservation<E>(
     };
     return yield* store.save({
       ...next,
+      failureCode: null,
+      lastAttemptError: null,
       phase: "RETURN_READY",
       returnBrief,
       exclusiveWriteAvailable: false,
@@ -172,10 +220,11 @@ export function makeObservation<E>(
   const status = Effect.fn("OrcaHandoff.status")(function* (
     input: { threadId: ThreadId; refresh?: boolean },
     files: boolean,
+    operate = true,
   ) {
     const row = yield* store.latest(input.threadId);
-    if (!input.refresh || !row?.itemUid || !row.itemNumber) return statusView(row, files);
-    return statusView(yield* observe(row, "inspect-item", files), files);
+    if (!input.refresh || !row?.lastConfirmed) return statusView(row, files, operate);
+    return statusView(yield* observe(row, "inspect-item", files), files, operate);
   });
   return { status, source, observe };
 }

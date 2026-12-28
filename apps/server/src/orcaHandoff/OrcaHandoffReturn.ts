@@ -10,7 +10,7 @@ import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { VcsProcess } from "../vcs/VcsProcess.ts";
-import { handoffError } from "./OrcaHandoffSnapshot.ts";
+import { eligibleForHandoff, handoffError } from "./OrcaHandoffSnapshot.ts";
 import type { Store, makeObservation } from "./OrcaHandoffObservation.ts";
 import type { HandoffRecordV1 } from "./OrcaHandoffStore.ts";
 
@@ -45,7 +45,7 @@ export const makeIsolation = Effect.gen(function* () {
   });
   return Effect.fn("OrcaHandoff.isolation")(function* (row: HandoffRecordV1, original: string) {
     const shell = yield* projections.getThreadShell(ThreadId.make(row.sourceRef.threadId));
-    if (!shell || shell.projectId !== row.sourceRef.projectId || shell.linkOrigin || shell.handoff)
+    if (!shell || shell.projectId !== row.sourceRef.projectId || !eligibleForHandoff(shell))
       return yield* handoffError("Source thread is unavailable or moved.");
     const project = Option.getOrUndefined(yield* projects.getById(shell.projectId));
     if (!project) return yield* handoffError("Source project is unavailable.");
@@ -61,8 +61,10 @@ export const makeIsolation = Effect.gen(function* () {
     const source = yield* fs.realPath(original);
     const root = yield* fs.realPath(cwd);
     // A retry after checkout or dispatch must reuse the same branch and command identity.
-    const branch = "t3/orca-return-" + row.operationId;
-    const threadId = ThreadId.make("thread:orca-return:" + row.operationId);
+    const op = row.lastConfirmed?.operationId;
+    if (!op) return yield* handoffError("Missing confirmed operation.");
+    const branch = "t3/orca-return-" + op;
+    const threadId = ThreadId.make("thread:orca-return:" + op);
     return Effect.fn("OrcaHandoff.createIsolatedThread")(function* (
       brief: OrcaHandoffReturnResponse["brief"],
     ) {
@@ -98,9 +100,39 @@ export const makeIsolation = Effect.gen(function* () {
         (yield* read(target, "symbolic-ref", "HEAD")).trim() !== "refs/heads/" + branch
       )
         return yield* handoffError("Unable to verify isolated return checkout.");
+      if (prior) {
+        const state = yield* read(
+          target,
+          "status",
+          "--porcelain=v1",
+          "-z",
+          "--untracked-files=all",
+          "--ignore-submodules=none",
+        );
+        if (state)
+          return yield* handoffError(
+            "Return checkout has local changes. Review and clean it before retrying.",
+          );
+        for (const binding of yield* projections.getThreadWorktreePaths()) {
+          if (binding.threadId === threadId) continue;
+          const bound = yield* fs
+            .realPath(binding.worktreePath)
+            .pipe(Effect.orElseSucceed(() => binding.worktreePath));
+          const relative = path.relative(target, bound);
+          if (
+            !relative ||
+            (!path.isAbsolute(relative) &&
+              relative !== ".." &&
+              !relative.startsWith(".." + path.sep))
+          )
+            return yield* handoffError(
+              "Return checkout is bound to another thread. Release it before retrying.",
+            );
+        }
+      }
       yield* orchestrator.dispatch({
         type: "thread.create",
-        commandId: CommandId.make("orca-return:" + row.operationId),
+        commandId: CommandId.make("orca-return:" + op),
         threadId,
         projectId: shell.projectId,
         title: "OrcaBot #" + brief.itemNumber + " · " + shell.title.slice(0, 100),
@@ -134,14 +166,12 @@ export function makeReturn<E, F, G>(
   }) {
     const start = yield* Clock.currentTimeMillis;
     let row = yield* store.latest(input.threadId);
-    if (
-      !row?.confirmed ||
-      !row.itemNumber ||
-      row.itemUid !== row.confirmed.itemUid ||
-      row.phase === "RECONCILING" ||
-      row.phase === "PREPARING"
-    )
+    if (!row?.lastConfirmed || row.phase === "RECONCILING" || row.phase === "PREPARING")
       return yield* handoffError("Reconcile the original handoff before returning.");
+    if (input.revision !== row.operationRevision)
+      return yield* handoffError("Refresh the handoff before returning.");
+    const base = row.lastConfirmed;
+    const create = yield* isolation(row, base.worktreePath);
     if (row.returnThreadId && row.returnBrief)
       return {
         threadId: row.returnThreadId,
@@ -149,16 +179,15 @@ export function makeReturn<E, F, G>(
         resumed: true,
         exclusiveWriteAvailable: false,
       } satisfies OrcaHandoffReturnResponse;
-    if (input.revision !== row.revision)
-      return yield* handoffError("Refresh the handoff before returning.");
-    const source = yield* observation.source(row);
-    if (!source.headSha)
+    if (!base.headSha)
       return yield* handoffError("A Git checkout is required for isolated return.");
-    const create = yield* isolation(row, source.worktreePath);
     if (!row.returnBrief) {
-      if (!row.returnRequestKey)
-        row = yield* store.save({ ...row, returnRequestKey: "t3-return:" + row.operationId });
-      row = yield* observation.observe(row, "request-return", true);
+      const first = !row.returnRequestKey;
+      if (first) {
+        const checked = yield* observation.observe(row, "inspect-item", true, true);
+        row = yield* store.save({ ...checked, returnRequestKey: "t3-return:" + base.operationId });
+      }
+      row = yield* observation.observe(row, "request-return", true, false, first);
     }
     const brief = row.returnBrief;
     if (!brief)

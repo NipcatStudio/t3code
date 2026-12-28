@@ -3,6 +3,8 @@ import * as NodeCrypto from "node:crypto";
 import * as Schema from "effect/Schema";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  isProviderNativeSubagentThread,
+  linkOriginIsFenced,
   ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
@@ -17,6 +19,8 @@ import {
 import { cancelledBeforeStart } from "../orchestration-v2/RestartBackgroundNote.ts";
 import { ProjectionStoreV2, type ProjectionRecords } from "../orchestration-v2/ProjectionStore.ts";
 import { ProjectService } from "../project/ProjectService.ts";
+import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
+import { ServerConfig } from "../config.ts";
 import { VcsProcess } from "../vcs/VcsProcess.ts";
 
 class HandoffError extends Schema.TaggedError<HandoffError>()("HandoffError", {
@@ -277,12 +281,44 @@ export function resolveWorkspace(worktreePath: string | null, workspaceRoot: str
   return worktreePath ?? workspaceRoot;
 }
 
+export function eligibleForHandoff(
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    "lineage" | "creationSource" | "handoff" | "linkOrigin" | "archivedAt"
+  >,
+) {
+  return (
+    thread.archivedAt == null &&
+    thread.handoff?.state !== "departing" &&
+    thread.handoff?.state !== "departed" &&
+    !isProviderNativeSubagentThread(thread) &&
+    !(thread.linkOrigin && linkOriginIsFenced(thread.linkOrigin))
+  );
+}
+export function checkoutKind(kind: string, t3: boolean, orca: boolean) {
+  return kind === "external-worktree" ? (t3 ? "t3-managed" : orca ? "orca-managed" : kind) : kind;
+}
+const decodeOrcaCheckout = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      ok: Schema.Literal(true),
+      result: Schema.Struct({
+        worktree: Schema.Struct({
+          id: Schema.String,
+          address: Schema.Struct({ worktree: Schema.String }),
+        }),
+      }),
+    }),
+  ),
+);
 export const makeSnapshotReader = Effect.gen(function* () {
   const projections = yield* ProjectionStoreV2;
   const projects = yield* ProjectService;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const vcs = yield* VcsProcess;
+  const managed = yield* makeIsManagedWorktreePath;
+  const config = yield* ServerConfig;
   const read = Effect.fn("OrcaHandoff.read")(function* (threadId: ThreadId, execute: boolean) {
     const records = yield* projections.getThreadRecords(
       threadId,
@@ -294,19 +330,43 @@ export const makeSnapshotReader = Effect.gen(function* () {
       },
     );
     const { thread } = records;
-    if (thread.deletedAt !== null || thread.archivedAt !== null)
+    if (thread.deletedAt !== null || !eligibleForHandoff(thread))
       return yield* handoffError("Thread is unavailable.");
     const project = Option.getOrUndefined(yield* projects.getById(thread.projectId));
     const workspacePath = resolveWorkspace(thread.worktreePath, project?.workspaceRoot);
     if (!workspacePath) return yield* handoffError("Missing project workspace.");
-    const git = yield* inspectGit(workspacePath, execute).pipe(
+    const inspected = yield* inspectGit(workspacePath, execute).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
       Effect.provideService(VcsProcess, vcs),
     );
+    const t3 =
+      inspected.worktreeKind === "external-worktree" && (yield* managed(inspected.worktreePath));
+    const orca =
+      !t3 && inspected.worktreeKind === "external-worktree"
+        ? yield* vcs
+            .run({
+              command: "orca",
+              operation: "OrcaHandoff.worktree",
+              cwd: config.stateDir,
+              args: ["worktree", "show", "--worktree", "path:" + inspected.worktreePath, "--json"],
+              timeoutMs: 4000,
+            })
+            .pipe(
+              Effect.flatMap((r) => decodeOrcaCheckout(r.stdout)),
+              Effect.map((r) => r.result.worktree),
+              Effect.orElseSucceed(() => null),
+            )
+        : null;
+    const git = {
+      ...inspected,
+      worktreeKind: checkoutKind(inspected.worktreeKind, t3, !!orca),
+      ...(orca ? { orcaWorktree: { id: orca.id, address: orca.address.worktree } } : {}),
+    };
     const shell = yield* projections.getThreadShell(threadId);
     if (
       !shell ||
+      !eligibleForHandoff(shell) ||
       shell.projectId !== thread.projectId ||
       shell.worktreePath !== thread.worktreePath
     )

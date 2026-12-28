@@ -1,4 +1,4 @@
-import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
+import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
 import { executeConnectedEnvironmentHttpRequest } from "@t3tools/client-runtime/state/environmentHttpAuth";
@@ -57,6 +57,7 @@ export const orcaHandoffExecuteCommand = createRuntimeCommand(connectionAtomRunt
     readonly bot?: string;
     readonly lane?: string;
     readonly note?: string;
+    readonly retryOriginal?: boolean;
     readonly settle?: boolean;
     readonly revision: number;
   }) {
@@ -67,13 +68,14 @@ export const orcaHandoffExecuteCommand = createRuntimeCommand(connectionAtomRunt
         group: "orcaHandoff",
         method: "POST",
         url: (urls) => urls.execute(),
-        timeoutMs: 125_000,
+        timeoutMs: 210_000,
         request: ({ client, headers }) =>
           client.execute({
             headers,
             payload: {
               threadId: input.threadId,
               revision: input.revision,
+              ...(input.retryOriginal ? { retryOriginal: true } : {}),
               ...(input.bot ? { bot: input.bot } : {}),
               ...(input.lane ? { lane: input.lane } : {}),
               ...(input.note ? { note: input.note } : {}),
@@ -85,22 +87,55 @@ export const orcaHandoffExecuteCommand = createRuntimeCommand(connectionAtomRunt
   }),
 });
 
+export const orcaUnlockAtom = Atom.make<string | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("orca-handoff:unlock"),
+);
+const known = new Set<string>();
+const prefix = "t3.orcaHandoff.known:";
+export function rememberedHandoff(key: string) {
+  if (known.has(key)) return true;
+  try {
+    return window.localStorage.getItem(prefix + key) === "1";
+  } catch {
+    return false;
+  }
+}
+export function rememberHandoff(key: string, active = true) {
+  if (active) known.add(key);
+  else known.delete(key);
+  try {
+    if (active) window.localStorage.setItem(prefix + key, "1");
+    else window.localStorage.removeItem(prefix + key);
+  } catch {
+    // Storage can be disabled. The in-memory guard remains active.
+  }
+}
 const fetchStatus = Effect.fn("orcaHandoff.status")(function* (
   ref: ScopedThreadRef,
   refresh: boolean,
 ) {
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-  return yield* registry.run(
+  const status = yield* registry.run(
     ref.environmentId,
     executeConnectedEnvironmentHttpRequest({
       group: "orcaHandoff",
       method: "POST",
       url: (urls) => urls.status(),
-      timeoutMs: 95000,
+      timeoutMs: 95_000,
       request: ({ client, headers }) =>
         client.status({ headers, payload: { threadId: ref.threadId, refresh } }),
     }),
   );
+  rememberHandoff(
+    scopedThreadKey(ref),
+    status.handedOff &&
+      (status.itemNumber !== null ||
+        status.failureCode === "confirmed_baseline_unavailable" ||
+        status.phase === "PREPARING" ||
+        status.phase === "RECONCILING"),
+  );
+  return status;
 });
 
 export const orcaStatusAtom = Atom.family((key: string | null) =>
@@ -130,9 +165,31 @@ export const returnOrcaCommand = createRuntimeCommand(connectionAtomRuntime, {
         group: "orcaHandoff",
         method: "POST",
         url: (urls) => urls.returnToT3(),
-        timeoutMs: 300000,
+        timeoutMs: 300_000,
         request: ({ client, headers }) =>
           client.returnToT3({
+            headers,
+            payload: { threadId: input.threadId, revision: input.revision },
+          }),
+      }),
+    );
+  }),
+});
+export const abandonOrcaCommand = createRuntimeCommand(connectionAtomRuntime, {
+  label: "orcaHandoff.abandon",
+  execute: Effect.fn("orcaHandoff.abandon")(function* (
+    input: ScopedThreadRef & { revision: number },
+  ) {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    return yield* registry.run(
+      input.environmentId,
+      executeConnectedEnvironmentHttpRequest({
+        group: "orcaHandoff",
+        method: "POST",
+        url: (urls) => urls.abandon(),
+        timeoutMs: 300_000,
+        request: ({ client, headers }) =>
+          client.abandon({
             headers,
             payload: { threadId: input.threadId, revision: input.revision },
           }),

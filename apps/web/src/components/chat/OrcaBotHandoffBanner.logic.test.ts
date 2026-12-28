@@ -1,5 +1,10 @@
 import { expect, it } from "vite-plus/test";
-import { orcaBannerState, recentProgress } from "./OrcaBotHandoffBanner.logic";
+import {
+  blocksOrcaTurn,
+  orcaGuard,
+  orcaBannerState,
+  recentProgress,
+} from "./OrcaBotHandoffBanner.logic";
 
 const row = {
   handedOff: true,
@@ -47,4 +52,30 @@ it("prefers verified progress and excludes owner specifications from the fallbac
   ];
   expect(recentProgress({ ...row, latestEvents })).toBe("context");
   expect(recentProgress({ ...row, latestEvents, botSummary: "verified" })).toBe("verified");
+});
+
+it("blocks new turns during unavailable status while allowing answers and approval feedback", () => {
+  expect(orcaGuard(null, "new", null, false)).toBeNull();
+  const offline = orcaGuard(null, "one", null, true);
+  for (const guard of [
+    offline,
+    orcaGuard(row, "one", null, false),
+    orcaGuard({ handedOff: false }, "one", null, true),
+  ]) {
+    expect(blocksOrcaTurn(guard, "turn")).toBe(true);
+    expect(blocksOrcaTurn(guard, "answer")).toBe(false);
+    expect(blocksOrcaTurn(guard, "approval")).toBe(false);
+  }
+  expect(
+    orcaGuard(
+      { ...row, itemNumber: null, phase: "BLOCKED", failureCode: "confirmed_baseline_unavailable" },
+      "one",
+      null,
+      false,
+    ),
+  ).toMatchObject({ locked: true, canReturn: false });
+  const override = offline?.token ?? null;
+  expect(blocksOrcaTurn(orcaGuard(null, "one", override, true), "turn")).toBe(false);
+  expect(blocksOrcaTurn(orcaGuard(null, "two", override, true), "turn")).toBe(true);
+  expect(blocksOrcaTurn(orcaGuard(row, "one", override, true), "turn")).toBe(true);
 });
