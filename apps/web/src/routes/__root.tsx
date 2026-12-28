@@ -22,6 +22,7 @@ import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import { CommandPalette } from "../components/CommandPaletteHost";
 import { CustomSnoozeDialogHost, UseInAnotherAppDialogHost } from "../components/LazyRootDialogs";
 import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";
+import { OrcaBotHandoffDialogHost } from "../components/chat/OrcaBotHandoffDialog";
 import { ThreadHandoffDialogHost } from "../components/chat/ThreadHandoffDialog";
 import { ThreadGroupDialogHost } from "../components/ThreadGroupDialog";
 import { ThreadPopoutHost } from "../components/ThreadPopoutHost";
@@ -220,6 +221,7 @@ function RootRouteBranch() {
       <ThreadGroupDialogHost />
       <GuestShareDialogHost />
       <ThreadHandoffDialogHost />
+      <OrcaBotHandoffDialogHost />
       <ThreadWorkspaceDialogHost />
       <ProjectCloneToastCoordinator />
       <ConnectDeviceApprovalCoordinator />

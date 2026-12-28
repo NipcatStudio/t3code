@@ -1244,12 +1244,98 @@ class EnvironmentWebhooksHttpApi extends HttpApiGroup.make("webhooks")
   .add(HttpApiEndpoint.get("webhookGet", WEBHOOK_PATH, webhookEndpoint))
   .annotate(HttpApi.RedactedNames, { params: ["token"] }) {}
 
+export const OrcaHandoffBotOption = Schema.Struct({
+  botId: Schema.String,
+  name: Schema.String,
+});
+export type OrcaHandoffBotOption = typeof OrcaHandoffBotOption.Type;
+
+export const OrcaHandoffLaneOption = Schema.Struct({
+  id: Schema.String,
+  slug: Schema.String,
+  name: Schema.String,
+  purpose: Schema.NullOr(Schema.String),
+});
+export type OrcaHandoffLaneOption = typeof OrcaHandoffLaneOption.Type;
+
+export const OrcaHandoffOptionsRequest = Schema.Struct({
+  threadId: ThreadId,
+  bot: Schema.optionalKey(Schema.String),
+});
+export type OrcaHandoffOptionsRequest = typeof OrcaHandoffOptionsRequest.Type;
+
+export const OrcaHandoffOptionsResponse = Schema.Struct({
+  available: Schema.Boolean,
+  reason: Schema.NullOr(Schema.String),
+  threadTitle: Schema.NullOr(Schema.String),
+  writerState: Schema.NullOr(Schema.String),
+  safeImmediateWrite: Schema.Boolean,
+  writerReasons: Schema.Array(Schema.String),
+  worktreeKind: Schema.NullOr(Schema.String),
+  worktreePath: Schema.NullOr(Schema.String),
+  branch: Schema.NullOr(Schema.String),
+  headShort: Schema.NullOr(Schema.String),
+  dirtyCount: NonNegativeInt,
+  selectedBotId: Schema.NullOr(Schema.String),
+  selectedBotName: Schema.NullOr(Schema.String),
+  selectedLaneSlug: Schema.NullOr(Schema.String),
+  selectedLaneName: Schema.NullOr(Schema.String),
+  matchReason: Schema.NullOr(Schema.String),
+  bots: Schema.Array(OrcaHandoffBotOption),
+  lanes: Schema.Array(OrcaHandoffLaneOption),
+});
+export type OrcaHandoffOptionsResponse = typeof OrcaHandoffOptionsResponse.Type;
+
+export const OrcaHandoffExecuteRequest = Schema.Struct({
+  threadId: ThreadId,
+  bot: Schema.optionalKey(Schema.String),
+  lane: Schema.optionalKey(Schema.String),
+  note: Schema.optionalKey(Schema.String),
+  settle: Schema.optionalKey(Schema.Boolean),
+});
+export type OrcaHandoffExecuteRequest = typeof OrcaHandoffExecuteRequest.Type;
+
+export const OrcaHandoffExecuteResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  action: Schema.String,
+  handoffId: Schema.String,
+  itemNumber: Schema.NullOr(Schema.Number),
+  botName: Schema.String,
+  laneSlug: Schema.NullOr(Schema.String),
+  laneName: Schema.NullOr(Schema.String),
+  handoffFile: Schema.String,
+  preTakeoverPatch: Schema.NullOr(Schema.String),
+  writerState: Schema.String,
+  settled: Schema.Boolean,
+  settledDetail: Schema.NullOr(Schema.String),
+});
+export type OrcaHandoffExecuteResponse = typeof OrcaHandoffExecuteResponse.Type;
+
+class EnvironmentOrcaHandoffHttpApi extends HttpApiGroup.make("orcaHandoff")
+  .add(
+    HttpApiEndpoint.post("options", "/api/orca-handoff/options", {
+      headers: OptionalBearerHeaders,
+      payload: OrcaHandoffOptionsRequest,
+      success: OrcaHandoffOptionsResponse,
+      error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("execute", "/api/orca-handoff/execute", {
+      headers: OptionalBearerHeaders,
+      payload: OrcaHandoffExecuteRequest,
+      success: OrcaHandoffExecuteResponse,
+      error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
 export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentMetadataHttpApi)
   .add(EnvironmentAuthHttpApi)
   .add(EnvironmentMcpOAuthHttpApi)
   .add(EnvironmentOrchestrationHttpApi)
   .add(EnvironmentPullRequestsHttpApi)
+  .add(EnvironmentOrcaHandoffHttpApi)
   .add(EnvironmentPreviewHttpApi)
   .add(EnvironmentProjectsHttpApi)
   .add(EnvironmentVoiceHttpApi)

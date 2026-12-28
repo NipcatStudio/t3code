@@ -77,10 +77,14 @@ describe("buildThreadActionMenuItems", () => {
       isRunning: true,
       canTurnIntoProject: true,
       canContinueElsewhere: true,
+      canHandoffToOrcaBot: true,
     });
     expect(items.find((item) => item.id === "archive")?.disabled).toBe(true);
     expect(items.find((item) => item.id === "turn-into-project")?.disabled).toBe(true);
     expect(items.find((item) => item.id === "continue-elsewhere")?.disabled).toBe(true);
+    const orcaItem = items.find((item) => item.id === "handoff-orcabot");
+    expect(orcaItem).toBeDefined();
+    expect(orcaItem?.disabled).not.toBe(true);
   });
 });
 
