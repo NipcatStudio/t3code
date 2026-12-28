@@ -31,7 +31,7 @@ export const orcaHandoffOptionsAtom = Atom.family((key: string) =>
             group: "orcaHandoff",
             method: "POST",
             url: (urls) => urls.options(),
-            timeoutMs: 30_000,
+            timeoutMs: 60_000,
             request: ({ client, headers }) =>
               client.options({
                 headers,
@@ -56,6 +56,7 @@ export const orcaHandoffExecuteCommand = createRuntimeCommand(connectionAtomRunt
     readonly lane?: string;
     readonly note?: string;
     readonly settle?: boolean;
+    readonly revision: number;
   }) {
     const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     return yield* registry.run(
@@ -64,12 +65,13 @@ export const orcaHandoffExecuteCommand = createRuntimeCommand(connectionAtomRunt
         group: "orcaHandoff",
         method: "POST",
         url: (urls) => urls.execute(),
-        timeoutMs: 50_000,
+        timeoutMs: 125_000,
         request: ({ client, headers }) =>
           client.execute({
             headers,
             payload: {
               threadId: input.threadId,
+              revision: input.revision,
               ...(input.bot ? { bot: input.bot } : {}),
               ...(input.lane ? { lane: input.lane } : {}),
               ...(input.note ? { note: input.note } : {}),

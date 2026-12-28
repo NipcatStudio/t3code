@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
   runAtomCommand,
@@ -54,8 +54,8 @@ function buildHandedOffTitle(
   botName: string,
   itemNumber: number | null,
 ): string {
-  const cleanTitle = currentTitle.replace(/^\[已移交→[^\]]+\]\s*/, "").trim();
-  const prefix = itemNumber !== null ? `[已移交→${botName} #${itemNumber}]` : `[已移交→${botName}]`;
+  const cleanTitle = currentTitle.replace(/^\[已(?:移交|投递)→[^\]]+\]\s*/, "").trim();
+  const prefix = itemNumber !== null ? `[已投递→${botName} #${itemNumber}]` : `[已投递→${botName}]`;
   return cleanTitle ? `${prefix} ${cleanTitle}` : prefix;
 }
 
@@ -84,6 +84,7 @@ function OrcaBotHandoffDialog({
     threadId: threadRef.threadId,
     ...(pickedBot ? { bot: pickedBot } : {}),
   });
+  const refresh = useAtomRefresh(orcaHandoffOptionsAtom(queryKey));
   const optionsResult = useAtomValue(orcaHandoffOptionsAtom(queryKey));
 
   const loading = AsyncResult.isInitial(optionsResult) || AsyncResult.isWaiting(optionsResult);
@@ -97,11 +98,13 @@ function OrcaBotHandoffDialog({
       })()
     : null;
 
-  const activeBotName = pickedBot ?? data?.selectedBotName ?? undefined;
+  const recovering = data?.current?.phase === "RECONCILING" || data?.current?.phase === "PREPARING";
+  const activeBotName = data?.selectedBotName ?? undefined;
+  const activeBotId = pickedBot ?? data?.selectedBotId ?? undefined;
   const activeLaneSlug =
     pickedLane && data?.lanes.some((l) => l.slug === pickedLane)
       ? pickedLane
-      : (data?.selectedLaneSlug ?? data?.lanes[0]?.slug ?? "home");
+      : (data?.selectedLaneSlug ?? data?.lanes[0]?.slug ?? "");
 
   const handleSubmit = () => {
     if (!data?.available || submitting) return;
@@ -110,13 +113,15 @@ function OrcaBotHandoffDialog({
     void runAtomCommand(appAtomRegistry, orcaHandoffExecuteCommand, {
       environmentId: threadRef.environmentId,
       threadId: threadRef.threadId,
-      ...(activeBotName ? { bot: activeBotName } : {}),
+      ...(activeBotId ? { bot: activeBotId } : {}),
       ...(activeLaneSlug ? { lane: activeLaneSlug } : {}),
       ...(trimmedNote ? { note: trimmedNote } : {}),
-      settle: settleAfter,
+      settle: settleAfter && !recovering,
+      revision: data.current?.revision ?? 0,
     }).then(async (result) => {
-      setSubmitting(false);
+      refresh();
       if (result._tag === "Failure") {
+        setSubmitting(false);
         if (isAtomCommandInterrupted(result)) return;
         const err = squashAtomCommandFailure(result);
         toastManager.add(
@@ -129,25 +134,47 @@ function OrcaBotHandoffDialog({
         return;
       }
       const res = result.value;
+      if (!res.ok) {
+        setSubmitting(false);
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title:
+              res.phase === "RECONCILING"
+                ? gt`Delivery unconfirmed. Check the original request before retrying.`
+                : gt`Could not hand off to OrcaBot`,
+            description: [res.failureCode, res.detail].filter(Boolean).join(" · "),
+          }),
+        );
+        return;
+      }
       if (renameAfter) {
         const nextTitle = buildHandedOffTitle(
           currentTitle || data.threadTitle || "",
           res.botName,
           res.itemNumber,
         );
-        await updateThreadMetadata({
+        const rename = await updateThreadMetadata({
           environmentId: threadRef.environmentId,
           input: { threadId: threadRef.threadId, title: nextTitle },
-        }).catch(() => undefined);
+        }).catch(() => null);
+        if (!rename || rename._tag === "Failure") {
+          toastManager.add(
+            stackedThreadToast({
+              type: "warning",
+              title: gt`Delivered, but the thread title could not be updated.`,
+            }),
+          );
+        }
       }
       const itemLabel = res.itemNumber !== null ? `#${res.itemNumber}` : res.handoffId;
       toastManager.add(
         stackedThreadToast({
           type: "success",
-          title: gt`Handed off to ${{ bot: res.botName }} (${{ item: itemLabel }})`,
-          description: res.preTakeoverPatch
-            ? gt`OrcaBot is awake and pulling thread context. A read-only patch backup of uncommitted changes was saved.`
-            : gt`OrcaBot is awake and pulling thread context.`,
+          title: res.reusedExisting
+            ? gt`Using existing item ${{ item: itemLabel }}. No new notification was sent.`
+            : gt`Delivered to ${{ bot: res.botName }} (${{ item: itemLabel }}). Waiting for bot confirmation.`,
+          description: res.settledDetail ?? undefined,
         }),
       );
       onClose();
@@ -171,14 +198,33 @@ function OrcaBotHandoffDialog({
           </DialogTitle>
           <DialogDescription>
             <T>
-              Transfer ownership of this thread to OrcaBot without using the current model. OrcaBot
-              will create or update a native Bot Item, pull thread history, and inspect the git
-              worktree while keeping uncommitted edits intact.
+              Send the current task and workspace snapshot to a Bot Item. The bot must confirm
+              before taking over.
             </T>
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
           <div className="space-y-4">
+            {data?.current ? (
+              <div className="space-y-1 text-sm" role="status">
+                <p>
+                  {[
+                    data.current.botName,
+                    data.current.laneSlug,
+                    data.current.itemNumber !== null ? "#" + data.current.itemNumber : null,
+                    data.current.phase,
+                    data.current.failureCode,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+                {recovering ? (
+                  <p>
+                    <T>Delivery unconfirmed. Check the original request before retrying.</T>
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
             {loading && data === null ? (
               <p className="flex items-center gap-2 text-muted-foreground text-sm">
                 <Spinner size="sm" />
@@ -207,15 +253,23 @@ function OrcaBotHandoffDialog({
                     {data.dirtyCount > 0 ? (
                       <Badge variant="secondary">
                         <T>
-                          <Var>{data.dirtyCount}</Var> uncommitted changes (patch backup)
+                          <Var>{data.dirtyCount}</Var> uncommitted changes
                         </T>
                       </Badge>
-                    ) : (
+                    ) : data.worktreeKind === "non-git" ? null : (
                       <Badge variant="secondary">
                         <T>Clean worktree</T>
                       </Badge>
                     )}
                   </div>
+                  {data.partialSnapshot ? (
+                    <p role="note">
+                      <T>
+                        Partial snapshot. A Git patch covers tracked changes only. Untracked files,
+                        staging state and changes inside submodules are excluded.
+                      </T>
+                    </p>
+                  ) : null}
                   {data.worktreePath ? (
                     <p className="truncate font-mono text-muted-foreground">{data.worktreePath}</p>
                   ) : null}
@@ -230,14 +284,14 @@ function OrcaBotHandoffDialog({
                   ) : null}
                 </div>
 
-                {data.bots.length > 0 ? (
+                {!recovering && !data.current?.itemNumber && data.bots.length > 0 ? (
                   <div className="space-y-1.5">
                     <div className="font-medium text-muted-foreground text-xs">
                       <T>Target Bot</T>
                     </div>
                     <RadioGroup
                       aria-label={gt`Target Bot`}
-                      value={activeBotName ?? ""}
+                      value={activeBotId ?? ""}
                       onValueChange={(val) => {
                         setPickedBot(String(val));
                         setPickedLane(undefined);
@@ -249,7 +303,7 @@ function OrcaBotHandoffDialog({
                           key={bot.botId}
                           className="flex cursor-pointer items-center gap-2 rounded-md border border-border px-2.5 py-1.5 text-sm"
                         >
-                          <Radio value={bot.name} />
+                          <Radio value={bot.botId} />
                           <span className="font-medium">{bot.name}</span>
                         </label>
                       ))}
@@ -257,7 +311,7 @@ function OrcaBotHandoffDialog({
                   </div>
                 ) : null}
 
-                {data.lanes.length > 0 ? (
+                {!recovering && !data.current?.itemNumber && data.lanes.length > 0 ? (
                   <div className="space-y-1.5">
                     <div className="font-medium text-muted-foreground text-xs">
                       <T>Target Lane</T>
@@ -313,6 +367,7 @@ function OrcaBotHandoffDialog({
                     <T>Handoff note (optional)</T>
                   </label>
                   <textarea
+                    disabled={recovering}
                     id="orca-handoff-note"
                     rows={2}
                     value={note}
@@ -332,7 +387,8 @@ function OrcaBotHandoffDialog({
                   </label>
                   <label className="flex cursor-pointer items-center gap-2">
                     <Checkbox
-                      checked={settleAfter}
+                      disabled={recovering}
+                      checked={settleAfter && !recovering}
                       onCheckedChange={(checked) => setSettleAfter(Boolean(checked))}
                     />
                     <T>Settle original thread after handoff when idle</T>
@@ -356,6 +412,8 @@ function OrcaBotHandoffDialog({
                 <Spinner size="sm" />
                 <T>Handing off…</T>
               </>
+            ) : recovering ? (
+              gt`Check original request`
             ) : activeBotName ? (
               gt`Hand off to ${{ bot: activeBotName }}`
             ) : (

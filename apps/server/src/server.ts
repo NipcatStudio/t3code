@@ -1043,7 +1043,12 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(CloudHttp.layer),
       Layer.provide(OrchestrationHttp.layer),
       Layer.provide(PullRequestHttp.layer),
-      Layer.provide(OrcaHandoffHttp.layer),
+      Layer.provide(
+        OrcaHandoffHttp.layer.pipe(
+          Layer.provide(ProjectionStoreV2.layer),
+          Layer.provide(RuntimeLayer.layerProjectService),
+        ),
+      ),
       Layer.provide(PreviewHttp.layer.pipe(Layer.provide(ThreadBrowser.layer))),
       Layer.provide(ProjectHttp.layer),
       Layer.provide(speechHttpApiLayer),

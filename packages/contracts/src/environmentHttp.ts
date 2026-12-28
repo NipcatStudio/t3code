@@ -1264,7 +1264,21 @@ export const OrcaHandoffOptionsRequest = Schema.Struct({
 });
 export type OrcaHandoffOptionsRequest = typeof OrcaHandoffOptionsRequest.Type;
 
+const OrcaHandoffPhase = Schema.Literals(["PREPARING", "SUBMITTED", "RECONCILING", "BLOCKED"]);
 export const OrcaHandoffOptionsResponse = Schema.Struct({
+  partialSnapshot: Schema.Boolean,
+  untrackedCount: NonNegativeInt,
+  dirtySubmoduleCount: NonNegativeInt,
+  current: Schema.NullOr(
+    Schema.Struct({
+      itemNumber: Schema.NullOr(Schema.Number),
+      phase: OrcaHandoffPhase,
+      failureCode: Schema.NullOr(Schema.String),
+      botName: Schema.String,
+      laneSlug: Schema.NullOr(Schema.String),
+      revision: NonNegativeInt,
+    }),
+  ),
   available: Schema.Boolean,
   reason: Schema.NullOr(Schema.String),
   threadTitle: Schema.NullOr(Schema.String),
@@ -1287,6 +1301,7 @@ export const OrcaHandoffOptionsResponse = Schema.Struct({
 export type OrcaHandoffOptionsResponse = typeof OrcaHandoffOptionsResponse.Type;
 
 export const OrcaHandoffExecuteRequest = Schema.Struct({
+  revision: Schema.optionalKey(NonNegativeInt),
   threadId: ThreadId,
   bot: Schema.optionalKey(Schema.String),
   lane: Schema.optionalKey(Schema.String),
@@ -1296,6 +1311,10 @@ export const OrcaHandoffExecuteRequest = Schema.Struct({
 export type OrcaHandoffExecuteRequest = typeof OrcaHandoffExecuteRequest.Type;
 
 export const OrcaHandoffExecuteResponse = Schema.Struct({
+  phase: OrcaHandoffPhase,
+  failureCode: Schema.NullOr(Schema.String),
+  detail: Schema.NullOr(Schema.String),
+  reusedExisting: Schema.Boolean,
   ok: Schema.Boolean,
   action: Schema.String,
   handoffId: Schema.String,

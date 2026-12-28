@@ -1,14 +1,23 @@
 import * as NodeOS from "node:os";
-
-import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import {
+  AuthFilesystemReadScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+} from "@t3tools/contracts/auth";
+import { CommandId } from "@t3tools/contracts/baseSchemas";
 import {
   EnvironmentHttpApi,
   EnvironmentInternalError,
+  OrcaHandoffBotOption,
+  OrcaHandoffLaneOption,
+  type OrcaHandoffExecuteRequest,
   type OrcaHandoffExecuteResponse,
+  type OrcaHandoffOptionsRequest,
   type OrcaHandoffOptionsResponse,
 } from "@t3tools/contracts/environmentHttp";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Duration from "effect/Duration";
+import * as Config from "effect/Config";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -17,181 +26,382 @@ import * as Stream from "effect/Stream";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-
 import { annotateEnvironmentRequest, requireEnvironmentScope } from "../auth/http.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
+import { ServerConfig } from "../config.ts";
+import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import {
+  handoffError,
+  encodeJson,
+  digest,
+  makeSnapshotReader,
+  type SnapshotFacts,
+  type TargetRef,
+} from "./OrcaHandoffSnapshot.ts";
+import { makeStore, type HandoffRecordV1 } from "./OrcaHandoffStore.ts";
 
-const JsonObjectSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
-const decodeJsonObjectOption = Schema.decodeUnknownOption(JsonObjectSchema);
-const isEnvironmentInternalError = Schema.is(EnvironmentInternalError);
-
-function makeInternalError(detail: string, traceId: string): EnvironmentInternalError {
+const decodeRouting = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    target: Schema.Struct({
+      botId: Schema.String,
+      botName: Schema.String,
+      laneId: Schema.NullOr(Schema.String),
+      laneName: Schema.NullOr(Schema.String),
+      laneSlug: Schema.NullOr(Schema.String),
+      matchReason: Schema.NullOr(Schema.String),
+    }),
+    orca: Schema.Struct({
+      availableBots: Schema.Array(OrcaHandoffBotOption),
+      availableLanes: Schema.Array(OrcaHandoffLaneOption),
+    }),
+  }),
+);
+const decodeJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
+function internal(cause: unknown) {
   return new EnvironmentInternalError({
     code: "internal_error",
     reason: "internal_error",
-    detail,
-    traceId,
+    detail: cause instanceof Error ? cause.message : String(cause),
+    traceId: "orca-handoff",
   });
 }
 
-function makeUnavailableOptions(reason: string): OrcaHandoffOptionsResponse {
+export function receiptUpdate(
+  row: HandoffRecordV1,
+  result: Record<string, unknown>,
+  timingsMs: Record<string, number>,
+): HandoffRecordV1 {
+  const legacySource = "t3:" + row.sourceRef.threadId;
+  const expectedSource =
+    legacySource.length <= 128 ? legacySource : "t3:sha256:" + digest(legacySource);
+  const matches =
+    result.operationId === row.operationId &&
+    result.requestKey === row.requestKey &&
+    result.operationDigest === row.operationDigest &&
+    result.handoffId === row.handoffId;
+  const uid = typeof result.itemUid === "string" ? result.itemUid : null;
+  const number =
+    typeof result.itemNumber === "number" &&
+    Number.isSafeInteger(result.itemNumber) &&
+    result.itemNumber > 0
+      ? result.itemNumber
+      : null;
+  const eventId = typeof result.lastEventId === "number" ? result.lastEventId : null;
+  if (
+    matches &&
+    result.ok === true &&
+    result.phase === "SUBMITTED" &&
+    uid &&
+    number &&
+    result.sourceId === expectedSource &&
+    (!row.confirmed || row.confirmed.itemUid === uid)
+  ) {
+    return {
+      ...row,
+      phase: "SUBMITTED",
+      itemUid: uid,
+      itemNumber: number,
+      itemVersion: typeof result.itemVersion === "number" ? result.itemVersion : null,
+      lastEventId: eventId,
+      failureCode: null,
+      timingsMs,
+      confirmed: {
+        itemUid: uid,
+        botId: row.targetRef.botId,
+        laneId: row.targetRef.laneId,
+        sourceId: expectedSource,
+        lastEventId: eventId,
+        operationDigest: row.operationDigest,
+        requestKey: row.requestKey,
+      },
+    };
+  }
+  const blocked =
+    matches &&
+    result.ok === false &&
+    result.phase === "BLOCKED" &&
+    typeof result.failureCode === "string" &&
+    result.failureCode !== "OUTCOME_UNKNOWN";
   return {
-    available: false,
-    reason,
-    threadTitle: null,
-    writerState: null,
-    safeImmediateWrite: false,
-    writerReasons: [],
-    worktreeKind: null,
-    worktreePath: null,
-    branch: null,
-    headShort: null,
-    dirtyCount: 0,
-    selectedBotId: null,
-    selectedBotName: null,
-    selectedLaneSlug: null,
-    selectedLaneName: null,
-    matchReason: null,
-    bots: [],
-    lanes: [],
+    ...row,
+    phase: blocked ? "BLOCKED" : "RECONCILING",
+    timingsMs,
+    itemUid: row.itemUid ?? (matches ? uid : null),
+    lastEventId: (matches ? eventId : null) ?? row.lastEventId,
+    failureCode:
+      matches && typeof result.failureCode === "string" ? result.failureCode : "OUTCOME_UNKNOWN",
   };
 }
+
+export function stdinRequest(
+  snapshot: Record<string, unknown>,
+  record: HandoffRecordV1,
+  retry: boolean,
+) {
+  const { handoffId, operationId, requestKey, operationDigest, snapshotDigest, confirmed } = record;
+  return {
+    ...snapshot,
+    snapshotDigest,
+    operation: { handoffId, operationId, requestKey, operationDigest, previous: confirmed, retry },
+  };
+}
+
+export const makeBridge = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const platform = yield* HostProcess.Platform;
+  const script =
+    (yield* Config.String("T3_ORCA_HANDOFF_SCRIPT").pipe(
+      Config.withDefault(""),
+      Effect.orDie,
+    )).trim() || path.join(NodeOS.homedir(), ".orca", "tools", "t3-handoff", "t3_handoff.py");
+  const call = Effect.fn("OrcaHandoff.bridge")(
+    function* (command: "bridge-options" | "submit-snapshot", input: unknown) {
+      if (!(yield* fs.exists(script)))
+        return yield* handoffError("Local Orca handoff script not found.");
+      const handle = yield* spawner.spawn(
+        ChildProcess.make(
+          platform === "win32" ? "python" : "python3",
+          [script, command, "--json"],
+          {
+            extendEnv: true,
+            env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+            stdin: Stream.encodeText(Stream.make(yield* encodeJson(input))),
+          },
+        ),
+      );
+      const [output] = yield* Effect.all(
+        [
+          Stream.mkString(Stream.decodeText(handle.stdout)),
+          Stream.runDrain(handle.stderr),
+          handle.exitCode,
+        ],
+        { concurrency: 3 },
+      );
+      return yield* decodeJson(output.trim());
+    },
+    Effect.scoped,
+    (effect, command) =>
+      effect.pipe(Effect.timeout(command === "bridge-options" ? "25 seconds" : "80 seconds")),
+  );
+  const routes = Effect.fn("OrcaHandoff.routes")(function* (
+    facts: SnapshotFacts,
+    bot?: string,
+    lane?: string,
+  ) {
+    const raw = yield* call("bridge-options", {
+      bot,
+      lane,
+      context: [facts.thread.title, facts.git.branch, facts.workspacePath].join(" "),
+    });
+    if (raw.ok !== true)
+      return yield* handoffError(
+        typeof raw.error === "string" ? raw.error : "Orca bridge unavailable.",
+      );
+    return yield* decodeRouting(raw);
+  });
+  return { routes, submit: (payload: unknown) => call("submit-snapshot", payload) };
+});
+
+export const makeService = Effect.gen(function* () {
+  const config = yield* ServerConfig;
+  const store = yield* makeStore(config.stateDir);
+  const read = yield* makeSnapshotReader;
+  const bridge = yield* makeBridge;
+  const orchestrator = yield* OrchestratorV2;
+  const projections = yield* ProjectionStoreV2;
+  const busy = new Set<string>();
+  const options = Effect.fn("OrcaHandoff.options")(function* (input: OrcaHandoffOptionsRequest) {
+    const facts = yield* read(input.threadId, false);
+    const row = yield* store.latest(input.threadId);
+    const { git, writerState } = facts;
+    const routing = yield* bridge
+      .routes(facts, input.bot ?? row?.confirmed?.botId ?? row?.targetRef.botId)
+      .pipe(Effect.result);
+    const target = routing._tag === "Success" ? routing.success.target : null;
+    const orca = routing._tag === "Success" ? routing.success.orca : null;
+    const dirtySubmoduleCount = git.repositories.filter((r) => r.dirty).length;
+    return {
+      available: !!target,
+      reason: routing._tag === "Failure" ? routing.failure.message : null,
+      threadTitle: facts.thread.title,
+      writerState: writerState.state,
+      safeImmediateWrite: writerState.safeImmediateWrite,
+      writerReasons: writerState.reasons,
+      worktreeKind: git.worktreeKind,
+      worktreePath: git.worktreePath,
+      branch: git.branch,
+      headShort: git.headShort,
+      dirtyCount: git.dirtyCount,
+      untrackedCount: git.untrackedCount,
+      dirtySubmoduleCount,
+      partialSnapshot:
+        !git.isGit ||
+        git.dirty ||
+        git.repositories.some((r) => r.dirty || !r.initialized || r.metadataMismatch),
+      selectedBotId: target?.botId ?? null,
+      selectedBotName: target?.botName ?? null,
+      selectedLaneSlug:
+        (target?.botId === row?.targetRef.botId ? row?.targetRef.laneSlug : null) ??
+        target?.laneSlug ??
+        null,
+      selectedLaneName:
+        (target?.botId === row?.targetRef.botId ? row?.targetRef.laneName : null) ??
+        target?.laneName ??
+        null,
+      matchReason: target?.matchReason ?? null,
+      bots: orca?.availableBots ?? [],
+      lanes: orca?.availableLanes ?? [],
+      current: row
+        ? {
+            itemNumber: row.itemNumber,
+            phase: row.phase,
+            failureCode: row.failureCode,
+            botName: row.targetRef.botName,
+            laneSlug: row.targetRef.laneSlug,
+            revision: row.revision,
+          }
+        : null,
+    } satisfies OrcaHandoffOptionsResponse;
+  });
+  const executeOne = Effect.fn("OrcaHandoff.execute")(function* (input: OrcaHandoffExecuteRequest) {
+    const started = yield* Clock.currentTimeMillis;
+    const { threadId } = input;
+    const prior = yield* store.latest(threadId);
+    const recovering = prior?.phase === "RECONCILING" || prior?.phase === "PREPARING";
+    if (input.revision !== undefined && input.revision !== (prior?.revision ?? 0))
+      return yield* handoffError("Handoff changed. Refresh before retrying.");
+    const facts = yield* read(threadId, !recovering);
+    if (recovering && prior.sourceRef.projectId !== facts.sourceRef.projectId)
+      return yield* handoffError("Cannot replay a handoff from another project.");
+    let target: TargetRef;
+
+    if (recovering) target = prior.targetRef;
+    else {
+      const routing = yield* bridge.routes(
+        facts,
+        input.bot ?? prior?.targetRef.botId,
+        input.lane ?? prior?.targetRef.laneSlug ?? undefined,
+      );
+      target = routing.target;
+      if (
+        prior?.confirmed &&
+        (target.botId !== prior.confirmed.botId || target.laneId !== prior.confirmed.laneId)
+      )
+        return {
+          ok: false,
+          phase: "BLOCKED",
+          failureCode: "conflict_lane_mismatch",
+          detail: "Choose the original bot and lane.",
+          reusedExisting: false,
+          action: "blocked",
+          handoffId: prior.handoffId,
+          itemNumber: prior.itemNumber,
+          botName: prior.targetRef.botName,
+          laneSlug: prior.targetRef.laneSlug,
+          laneName: prior.targetRef.laneName,
+          handoffFile: "",
+          preTakeoverPatch: null,
+          writerState: facts.writerState.state,
+          settled: false,
+          settledDetail: null,
+        } satisfies OrcaHandoffExecuteResponse;
+    }
+    const { record, snapshot, retry } = yield* store.prepare(
+      threadId,
+      prior,
+      recovering ? null : { ...facts, targetRef: target, note: input.note?.trim() ?? "" },
+    );
+    const prepared = yield* Clock.currentTimeMillis;
+    const request = stdinRequest(snapshot, record, retry);
+    const raw: Record<string, unknown> = yield* bridge
+      .submit(request)
+      .pipe(Effect.orElseSucceed(() => ({})));
+    const done = yield* Clock.currentTimeMillis;
+    const final = yield* store.save(
+      receiptUpdate(record, raw, {
+        prepare: prepared - started,
+        bridge: done - prepared,
+        total: done - started,
+      }),
+    );
+    const ok = final.phase === "SUBMITTED";
+    let settled = false;
+    if (ok && input.settle && !retry && facts.writerState.safeImmediateWrite) {
+      settled = yield* Effect.gen(function* () {
+        const current = yield* projections.getThreadShell(threadId);
+        if (
+          !current ||
+          current.activeRunId !== null ||
+          current.pendingRuntimeRequest ||
+          current.pendingBackgroundTasks?.length !== 0 ||
+          current.runningSubagentCount ||
+          current.activityRunStatus ||
+          current.handoffBlocked
+        )
+          return false;
+        yield* orchestrator.dispatch({
+          type: "thread.auto-settle",
+          threadId,
+          commandId: CommandId.make("orca-handoff:" + record.operationId),
+          snapshotAt: current.updatedAt,
+        });
+        return true;
+      }).pipe(Effect.orElseSucceed(() => false));
+    }
+    return {
+      ok,
+      phase: final.phase,
+      failureCode: final.failureCode,
+      detail: typeof raw.error === "string" ? raw.error : null,
+      reusedExisting: ok && raw.reusedExisting === true,
+      action:
+        typeof raw.action === "string"
+          ? raw.action
+          : final.phase === "BLOCKED"
+            ? "blocked"
+            : "reconciling",
+      handoffId: record.handoffId,
+      itemNumber: final.itemNumber,
+      botName: target.botName,
+      laneSlug: target.laneSlug,
+      laneName: target.laneName,
+      handoffFile: typeof raw.handoffFile === "string" ? raw.handoffFile : "",
+      preTakeoverPatch: typeof raw.preTakeoverPatch === "string" ? raw.preTakeoverPatch : null,
+      writerState: facts.writerState.state,
+      settled,
+      settledDetail: input.settle && !settled ? "Thread was not settled." : null,
+    } satisfies OrcaHandoffExecuteResponse;
+  });
+  const execute = Effect.fn("OrcaHandoff.exclusive")(function* (input: OrcaHandoffExecuteRequest) {
+    if (busy.has(input.threadId)) return yield* handoffError("Handoff already in progress.");
+    busy.add(input.threadId);
+    return yield* executeOne(input).pipe(
+      Effect.ensuring(Effect.sync(() => busy.delete(input.threadId))),
+    );
+  });
+  return { options, execute };
+});
 
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "orcaHandoff",
   Effect.fnUntraced(function* (handlers) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const platform = yield* HostProcess.Platform;
-
-    const resolveScriptPath = (): string => {
-      const override = process.env.T3_ORCA_HANDOFF_SCRIPT?.trim();
-      if (override) return override;
-      return path.join(NodeOS.homedir(), ".orca", "tools", "t3-handoff", "t3_handoff.py");
-    };
-
-    const runPythonJson = (
-      scriptPath: string,
-      cliArgs: ReadonlyArray<string>,
-      timeoutSeconds: number,
-      traceId: string,
-    ) =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const pythonBin = platform === "win32" ? "python" : "python3";
-          const handle = yield* spawner.spawn(
-            ChildProcess.make(pythonBin, [scriptPath, ...cliArgs], {
-              extendEnv: true,
-              env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
-            }),
-          );
-          const [stdout, stderr, exitCode] = yield* Effect.all(
-            [
-              Stream.mkString(Stream.decodeText(handle.stdout)),
-              Stream.mkString(Stream.decodeText(handle.stderr)),
-              handle.exitCode,
-            ],
-            { concurrency: 3 },
-          );
-          const trimmed = stdout.trim();
-          if (trimmed.length > 0) {
-            const parsed = decodeJsonObjectOption(trimmed);
-            if (parsed._tag === "Some") {
-              if (parsed.value.ok === false) {
-                const detail =
-                  typeof parsed.value.error === "string"
-                    ? parsed.value.error
-                    : "Orca handoff command reported failure.";
-                return yield* makeInternalError(detail, traceId);
-              }
-              return parsed.value;
-            }
-          }
-          const detail = stderr.trim() || `t3_handoff.py exited with code ${String(exitCode)}.`;
-          return yield* makeInternalError(detail, traceId);
-        }),
-      ).pipe(
-        Effect.timeout(Duration.seconds(timeoutSeconds)),
-        Effect.mapError((cause) =>
-          isEnvironmentInternalError(cause)
-            ? cause
-            : makeInternalError(cause instanceof Error ? cause.message : String(cause), traceId),
-        ),
-      );
-
+    const service = yield* makeService;
     return handlers
       .handle(
         "options",
         Effect.fn("environment.orcaHandoff.options")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          const scriptPath = resolveScriptPath();
-          const exists = yield* fs.exists(scriptPath).pipe(Effect.orElseSucceed(() => false));
-          if (!exists) {
-            return makeUnavailableOptions(`Local handoff script not found: ${scriptPath}`);
-          }
-          const cliArgs = ["discover", "--thread", args.payload.threadId, "--json"];
-          if (args.payload.bot?.trim()) {
-            cliArgs.push("--bot", args.payload.bot.trim());
-          }
-          const raw = yield* runPythonJson(scriptPath, cliArgs, 25, "orca-handoff-options").pipe(
-            traceLocalHandlerWork,
-          );
-          const orca = (raw.orca ?? {}) as Record<string, unknown>;
-          if (typeof orca.error === "string" && orca.error.trim()) {
-            return makeUnavailableOptions(orca.error);
-          }
-          const thread = (raw.thread ?? {}) as Record<string, unknown>;
-          const git = (raw.git ?? {}) as Record<string, unknown>;
-          const writer = (raw.writerState ?? {}) as Record<string, unknown>;
-          const bot = (orca.bot ?? null) as Record<string, unknown> | null;
-          const lane = (orca.lane ?? null) as Record<string, unknown> | null;
-          const botsRaw = Array.isArray(orca.availableBots) ? orca.availableBots : [];
-          const lanesRaw = Array.isArray(orca.availableLanes) ? orca.availableLanes : [];
-
-          return {
-            available: true,
-            reason: null,
-            threadTitle: typeof thread.title === "string" ? thread.title : null,
-            writerState: typeof writer.state === "string" ? writer.state : null,
-            safeImmediateWrite: writer.safeImmediateWrite === true,
-            writerReasons: Array.isArray(writer.reasons)
-              ? writer.reasons.filter((r): r is string => typeof r === "string")
-              : [],
-            worktreeKind: typeof git.worktreeKind === "string" ? git.worktreeKind : null,
-            worktreePath: typeof git.worktreePath === "string" ? git.worktreePath : null,
-            branch: typeof git.branch === "string" ? git.branch : null,
-            headShort: typeof git.headShort === "string" ? git.headShort : null,
-            dirtyCount:
-              typeof git.dirtyCount === "number" &&
-              Number.isFinite(git.dirtyCount) &&
-              git.dirtyCount >= 0
-                ? Math.trunc(git.dirtyCount)
-                : 0,
-            selectedBotId: typeof bot?.botId === "string" ? bot.botId : null,
-            selectedBotName: typeof bot?.name === "string" ? bot.name : null,
-            selectedLaneSlug: typeof lane?.slug === "string" ? lane.slug : null,
-            selectedLaneName: typeof lane?.name === "string" ? lane.name : null,
-            matchReason: typeof orca.matchReason === "string" ? orca.matchReason : null,
-            bots: botsRaw
-              .filter((b): b is Record<string, unknown> => typeof b === "object" && b !== null)
-              .map((b) => ({
-                botId: String(b.botId ?? ""),
-                name: String(b.name ?? ""),
-              }))
-              .filter((b) => b.botId.length > 0 && b.name.length > 0),
-            lanes: lanesRaw
-              .filter((l): l is Record<string, unknown> => typeof l === "object" && l !== null)
-              .map((l) => ({
-                id: String(l.id ?? ""),
-                slug: String(l.slug ?? ""),
-                name: String(l.name ?? ""),
-                purpose: typeof l.purpose === "string" ? l.purpose : null,
-              }))
-              .filter((l) => l.id.length > 0 && l.slug.length > 0),
-          } satisfies OrcaHandoffOptionsResponse;
+          yield* requireEnvironmentScope(AuthFilesystemReadScope);
+          return yield* service
+            .options(args.payload)
+            .pipe(traceLocalHandlerWork, Effect.mapError(internal));
         }),
       )
       .handle(
@@ -199,52 +409,11 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orcaHandoff.execute")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
-          const scriptPath = resolveScriptPath();
-          const exists = yield* fs.exists(scriptPath).pipe(Effect.orElseSucceed(() => false));
-          if (!exists) {
-            return yield* makeInternalError(
-              `Local handoff script not found: ${scriptPath}`,
-              "orca-handoff-execute",
-            );
-          }
-          const cliArgs = ["handoff", "--thread", args.payload.threadId, "--execute", "--json"];
-          if (args.payload.bot?.trim()) {
-            cliArgs.push("--bot", args.payload.bot.trim());
-          }
-          if (args.payload.lane?.trim()) {
-            cliArgs.push("--lane", args.payload.lane.trim());
-          }
-          if (args.payload.note?.trim()) {
-            cliArgs.push("--note", args.payload.note.trim());
-          }
-          if (args.payload.settle) {
-            cliArgs.push("--settle");
-          }
-          const raw = yield* runPythonJson(scriptPath, cliArgs, 45, "orca-handoff-execute").pipe(
-            traceLocalHandlerWork,
-          );
-          const target = (raw.target ?? {}) as Record<string, unknown>;
-          const writer = (raw.writerState ?? {}) as Record<string, unknown>;
-          const settledObj = (raw.settled ?? null) as Record<string, unknown> | null;
-          const itemNumber =
-            typeof raw.itemNumber === "number" && Number.isFinite(raw.itemNumber)
-              ? raw.itemNumber
-              : null;
-          return {
-            ok: raw.ok === true,
-            action: typeof raw.action === "string" ? raw.action : "submit_intake",
-            handoffId: typeof raw.handoffId === "string" ? raw.handoffId : "",
-            itemNumber,
-            botName: typeof target.botName === "string" ? target.botName : "OrcaBot",
-            laneSlug: typeof target.laneSlug === "string" ? target.laneSlug : null,
-            laneName: typeof target.laneName === "string" ? target.laneName : null,
-            handoffFile: typeof raw.handoffFile === "string" ? raw.handoffFile : "",
-            preTakeoverPatch:
-              typeof raw.preTakeoverPatch === "string" ? raw.preTakeoverPatch : null,
-            writerState: typeof writer.state === "string" ? writer.state : "unknown",
-            settled: settledObj?.ok === true,
-            settledDetail: typeof settledObj?.detail === "string" ? settledObj.detail : null,
-          } satisfies OrcaHandoffExecuteResponse;
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireEnvironmentScope(AuthFilesystemReadScope);
+          return yield* service
+            .execute(args.payload)
+            .pipe(traceLocalHandlerWork, Effect.mapError(internal));
         }),
       );
   }),
