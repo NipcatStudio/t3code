@@ -565,9 +565,11 @@ function unavailableRequirement(
 }
 
 function repositoryReadError(
+  requirementOf: UnavailableRequirementOf,
   repository: string,
   error: PullRequestProviderError | null | undefined,
 ): string {
+  if (error && isProviderUnusable(error)) return providerDetail(requirementOf, error);
   if (error?.reason === "rate-limited" && error.retryAt !== undefined) {
     return `Reads of ${repository} are paused due to a rate limit. ${SourceControlRateLimit.retryHint(error.retryAt)}`;
   }
@@ -1948,7 +1950,7 @@ const make = Effect.gen(function* () {
                   {
                     projectId: project.project.id,
                     projectTitle: project.project.title,
-                    message: repositoryReadError(project.repository, error),
+                    message: repositoryReadError(requirementOf, project.repository, error),
                     ...(error.reason === "failed" ? {} : { reason: error.reason }),
                   },
                 ],
@@ -2175,11 +2177,15 @@ const make = Effect.gen(function* () {
     const readable = selected.filter((project) => viewerFor(project) !== undefined);
     const unreadable = selected
       .filter((project) => viewerFor(project) === undefined)
-      .map((project) => ({
-        projectId: project.project.id,
-        projectTitle: project.project.title,
-        message: repositoryReadError(project.repository, viewerErrorFor(project)),
-      }));
+      .map((project) => {
+        const error = viewerErrorFor(project);
+        return {
+          projectId: project.project.id,
+          projectTitle: project.project.title,
+          message: repositoryReadError(requirementOf, project.repository, error),
+          ...(error?.reason === "unauthenticated" ? { reason: error.reason } : {}),
+        };
+      });
     if (readable.length === 0) {
       const listResult: PullRequestListResult = {
         viewers: viewers as PullRequestListResult["viewers"],

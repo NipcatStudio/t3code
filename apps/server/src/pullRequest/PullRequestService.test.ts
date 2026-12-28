@@ -862,6 +862,41 @@ it.effect("says when to retry a host whose viewer lookup is rate-limited", () =>
   }),
 );
 
+it.effect("keeps GitHub rows and identifies the project whose Gongfeng viewer failed", () =>
+  Effect.gen(function* () {
+    const gongfeng = SourceControlProviderKind.make("gongfeng");
+    const service = yield* makeService({
+      projects: [
+        project({
+          id: "gf",
+          title: "Private",
+          workspaceRoot: "/gf",
+          repository: "acme/private",
+          provider: gongfeng,
+          host: "git.code.tencent.com",
+        }),
+        project({ id: "gh", title: "Public", workspaceRoot: "/gh", repository: "acme/public" }),
+      ],
+      providers: [
+        fakePullRequestProvider(gongfeng, {
+          getViewer: () => Effect.fail(unusable(gongfeng, "unauthenticated")),
+        }),
+        fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          listChangeRequests: () =>
+            Effect.succeed({
+              items: [changeRequest(7, "2026-07-05T00:00:00Z")],
+              truncated: false,
+              continues: true,
+            }),
+        }),
+      ],
+    });
+    const result = yield* service.list({ state: "open" });
+    expect(result.entries).toMatchObject([{ projectId: "gh", number: 7 }]);
+    expect(result.errors).toMatchObject([{ projectId: "gf", message: "gongfeng is not usable." }]);
+  }),
+);
+
 it.effect("retains an unavailable host's summary when it is the only queried host", () =>
   Effect.gen(function* () {
     for (const reason of ["missing-tool", "unauthenticated"] as const) {

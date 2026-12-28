@@ -16,6 +16,21 @@ import {
 } from "./providerSettingsForm.ts";
 
 describe("ProviderSettingsForm helpers", () => {
+  it("links the Gongfeng secret field to the official token settings", () => {
+    const settingsSchema = sourceControlClients.get("gongfeng").settings;
+    if (!settingsSchema) throw new Error("Gongfeng has no settings schema");
+    expect(
+      deriveProviderSettingsFields({ settingsSchema }).find((field) => field.key === "token"),
+    ).toMatchObject({
+      control: "password",
+      secret: true,
+      descriptionLink: {
+        label: "Open Gongfeng token settings",
+        href: "https://git.code.tencent.com/profile/account",
+      },
+    });
+  });
+
   it("links the Bitbucket API token description to token creation with the required scopes", () => {
     const settingsSchema = sourceControlClients.get("bitbucket").settings;
     if (settingsSchema === undefined) throw new Error("Bitbucket has no settings schema");

@@ -1,3 +1,4 @@
+import { sourceControlMessageText } from "@t3tools/client-runtime/contract-labels";
 import { heldPullRequestListEntriesAtom } from "@t3tools/client-runtime/state/pull-requests";
 import {
   type EnvironmentPullRequestEntry,
@@ -1252,7 +1253,7 @@ export function PullRequestsPage() {
       (error) =>
         [
           pullRequestProjectKey({ id: error.projectId, environmentId: error.environmentId }),
-          error.message,
+          sourceControlMessageText(error.message, resolve),
         ] as const,
     ),
   );
@@ -1355,6 +1356,13 @@ export function PullRequestsPage() {
       {panelToggleControls}
     </div>
   );
+  const projectErrors = new Map(
+    (answered?.errors ?? []).map((error) => [
+      JSON.stringify([error.environmentId, error.projectId, error.message]),
+      error,
+    ]),
+  );
+  const authError = answered?.errors.find((error) => error.reason === "unauthenticated");
   const listError = listQuery.error
     ? `${environmentLabels.get(listQuery.error.environmentId) || gt`Environment`}: ${listQuery.error.message}`
     : null;
@@ -1367,6 +1375,42 @@ export function PullRequestsPage() {
     (!querySettled || (showingCarried && listQuery.isPending));
   const listBody = (
     <>
+      {projectErrors.size > 0 ? (
+        <div className="flex items-start justify-between gap-3 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs">
+          <details className="min-w-0">
+            <summary className="cursor-pointer">{gt`Some projects could not be checked for pull requests.`}</summary>
+            {[...projectErrors].map(([key, error]) => (
+              <p key={key} className="mt-1 wrap-anywhere">
+                {error.projectTitle}: {sourceControlMessageText(error.message, resolve)}
+              </p>
+            ))}
+          </details>
+          <div className="flex shrink-0 items-center gap-2">
+            {authError ? (
+              <Button
+                size="xs"
+                variant="outline"
+                render={
+                  <Link
+                    to="/settings/source-control"
+                    search={{ machine: authError.environmentId }}
+                  />
+                }
+              >
+                {gt`Open settings`}
+              </Button>
+            ) : null}
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={refreshing}
+              onClick={() => void refreshFromHost()}
+            >
+              <T>Retry</T>
+            </Button>
+          </div>
+        </div>
+      ) : null}
       {!capabilityKnown ? (
         <PullRequestListGhost rows={7} caption={gt`Loading pull requests…`} />
       ) : !pullRequestsSupported ? (
@@ -1376,7 +1420,7 @@ export function PullRequestsPage() {
         />
       ) : firstLoad ? (
         <PullRequestListGhost rows={7} caption={gt`Loading pull requests…`} />
-      ) : listError && shownCount === 0 ? (
+      ) : listError && shownCount === 0 && listData === null ? (
         <PullRequestsUnavailableState
           error={listError}
           {...(settingsEnvironmentId === undefined ? {} : { settingsEnvironmentId })}
@@ -1399,7 +1443,7 @@ export function PullRequestsPage() {
             search.host !== undefined
           }
           searching={typedQuery.length > 0 && (!querySettled || showingCarried)}
-          listErrors={answered?.errors ?? []}
+          incomplete={projectErrors.size > 0}
           canLoadMore={answered?.truncated === true && (canContinue || pageSize < MAX_PAGE_SIZE)}
           loadingMore={loadingMore}
           onClearQuery={() => updateListScope({ q: undefined })}
@@ -1423,7 +1467,7 @@ export function PullRequestsPage() {
         />
       )}
 
-      {listError && shownCount > 0 ? (
+      {listError && (shownCount > 0 || listData !== null) ? (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs">
           <span>{gt`${{ error: listError }} Showing the last pull requests loaded.`}</span>
           <div className="flex shrink-0 items-center gap-2">
@@ -1479,7 +1523,11 @@ export function PullRequestsPage() {
         Icon: getSourceControlPresentationForKind(entry.kind).Icon,
         ...(summary === undefined || summary.configured
           ? {}
-          : { unavailable: summary.detail ?? gt`This host could not be read.` }),
+          : {
+              unavailable: summary.detail
+                ? sourceControlMessageText(summary.detail, resolve)
+                : gt`This host could not be read.`,
+            }),
       };
     }),
   ];

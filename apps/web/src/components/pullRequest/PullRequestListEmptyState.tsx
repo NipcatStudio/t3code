@@ -1,6 +1,6 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
-import { part, plural, T, useGT, Var } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import { PlusIcon, SearchIcon } from "lucide-react";
 
 import { openCommandPalette } from "../../commandPaletteBus";
@@ -55,7 +55,7 @@ export function PullRequestListEmptyState({
   query,
   filtered,
   searching,
-  listErrors,
+  incomplete,
   hasProjects,
   canLoadMore,
   loadingMore,
@@ -67,7 +67,7 @@ export function PullRequestListEmptyState({
   query: string;
   filtered: boolean;
   searching: boolean;
-  listErrors: ReadonlyArray<{ readonly message: string }>;
+  incomplete: boolean;
   hasProjects: boolean;
   canLoadMore: boolean;
   loadingMore: boolean;
@@ -114,18 +114,9 @@ export function PullRequestListEmptyState({
     );
   }
 
-  const listError = listErrors[0];
-  const otherErrorCount = listErrors.length - 1;
-  const errorDetail =
-    listError === undefined || otherErrorCount === 0
-      ? listError?.message
-      : gt`${{ error: listError.message }} ${plural(
-          { count: otherErrorCount },
-          {
-            one: part`${{ count: otherErrorCount }} more project could not be searched.`,
-            other: part`${{ count: otherErrorCount }} more projects could not be searched.`,
-          },
-        )}`;
+  const errorDetail = incomplete
+    ? gt`No matching pull requests from the projects that responded.`
+    : undefined;
 
   if (query.length > 0) {
     return (
@@ -133,7 +124,7 @@ export function PullRequestListEmptyState({
         <BranchMark joined={false} />
         <EmptyHeader>
           <EmptyTitle>
-            {listError ? (
+            {incomplete ? (
               <T>
                 Could not finish searching for “<Var>{shownQuery}</Var>”
               </T>
@@ -144,7 +135,7 @@ export function PullRequestListEmptyState({
             )}
           </EmptyTitle>
           <EmptyDescription>
-            {listError === undefined ? (
+            {!incomplete ? (
               canLoadMore ? (
                 <T>
                   Nothing loaded so far matches it. Load more pull requests to search older ones, or
@@ -181,8 +172,8 @@ export function PullRequestListEmptyState({
       <BranchMark joined={false} />
       <EmptyHeader>
         <EmptyTitle>
-          {listError
-            ? gt`Could not load pull requests`
+          {incomplete
+            ? gt`No pull requests to show`
             : filtered
               ? gt`Nothing under these filters`
               : gt`No pull requests`}

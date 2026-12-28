@@ -51,7 +51,10 @@ import {
 } from "./settingsLayout";
 import { useSearchableSetting, sourceControlHostSettingsSearchId } from "./settingsSearch";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
-import { sourceControlInstallHintText } from "@t3tools/client-runtime/contract-labels";
+import {
+  sourceControlInstallHintText,
+  sourceControlMessageText,
+} from "@t3tools/client-runtime/contract-labels";
 import { isSourceControlProviderOffered } from "@t3tools/client-runtime/operations/projects";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { sourceControlIcon } from "~/sourceControlPresentation";
@@ -211,6 +214,10 @@ function itemSummary({
           {authDetail ? <span>· {authDetail}</span> : null}
         </>
       );
+    }
+
+    if (item.kind === "gongfeng" && Option.isSome(auth.detail)) {
+      return <span>{sourceControlMessageText(auth.detail.value, resolve)}</span>;
     }
 
     if (!item.executable && auth.status === "unauthenticated") {

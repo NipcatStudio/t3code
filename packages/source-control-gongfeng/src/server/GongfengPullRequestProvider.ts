@@ -34,6 +34,7 @@ import * as Schema from "effect/Schema";
 
 import { definition } from "../shared/definition.ts";
 import * as GongfengApi from "./GongfengApi.ts";
+import { GONGFENG_TOKEN_HINT } from "./GongfengCredentials.ts";
 import { isGongfengDraft, mapGongfengState } from "./GongfengSourceControlProvider.ts";
 
 export const threadCapabilities = {
@@ -660,12 +661,7 @@ export const make = Effect.gen(function* () {
     kind: definition.kind,
     capabilities: CAPABILITIES,
     threadCapabilities,
-    unavailableRequirement: {
-      missing:
-        "Add a Tencent Gongfeng access token in Settings → Source control & issues, or set NIPCAT_GONGFENG_TOKEN.",
-      unauthenticated:
-        "Tencent Gongfeng rejected the access token. Update it in Settings → Source control & issues.",
-    },
+    unavailableRequirement: { missing: GONGFENG_TOKEN_HINT },
     readersMayComment: true,
     readsPublicHostWithoutCheckout: true,
 

@@ -965,7 +965,6 @@ const isFailedList = Schema.is(PullRequestOperationError);
 export function observeFailedPullRequestList(
   result: AsyncResult.Failure<PullRequestListResult, unknown>,
 ): { readonly value: PullRequestListResult; readonly observedAt: number } | undefined {
-  if (result.waiting) return undefined;
   const error = Option.getOrNull(Cause.findErrorOption(result.cause));
   if ((!isUnavailableList(error) && !isFailedList(error)) || error.listResult === undefined) {
     return undefined;
@@ -1003,22 +1002,21 @@ function createMergedEnvironmentQuery<Input, A>(
         isPending ||= result.waiting;
         awaitingFirstAnswer ||= isAwaitingAnswer(result);
         if (result.waiting) pendingEnvironments.add(target.environmentId);
-        if (result._tag === "Failure" && error === null) {
+        // A batch with no readable host still carries project errors and host routing data.
+        const partial = result._tag === "Failure" ? observeFailure?.(result) : undefined;
+        if (result._tag === "Failure" && partial === undefined && error === null) {
           error = {
             environmentId: target.environmentId,
             cause: result.cause,
           };
         }
-        const value = AsyncResult.getOrElse(result, () => null);
+        const value = partial?.value ?? AsyncResult.getOrElse(result, () => null);
         if (value !== null) values.push([target.environmentId, value]);
         if (result._tag === "Failure") failed.push(target);
         if (result._tag === "Success") {
           observations.push([target.environmentId, result.value, result.timestamp]);
-        } else if (result._tag === "Failure") {
-          const observation = observeFailure?.(result);
-          if (observation !== undefined) {
-            observations.push([target.environmentId, observation.value, observation.observedAt]);
-          }
+        } else if (partial !== undefined) {
+          observations.push([target.environmentId, partial.value, partial.observedAt]);
         }
       }
       return {

@@ -293,7 +293,7 @@ export function SourceControlHostFieldsForm(props: {
   const [drafts, setDrafts] = useState<Readonly<Record<string, string>>>({});
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const fields = sourceControlHostSettingsFields(props.settings);
+  const fields = sourceControlHostSettingsFields(props.settings, m);
   const isSet = (key: string) => {
     const value = saved[key];
     return typeof value === "string" ? value.length > 0 : value !== undefined;
@@ -358,6 +358,14 @@ export function SourceControlHostFieldsForm(props: {
           )}
           {field.description ? (
             <Text className="text-xs text-foreground-muted">{field.description}</Text>
+          ) : null}
+          {field.descriptionLink ? (
+            <Button
+              label={field.descriptionLink.label}
+              tone="text"
+              size="compact"
+              onPress={() => void tryOpenExternalUrl(field.descriptionLink!.href, "provider-auth")}
+            />
           ) : null}
         </View>
       ))}

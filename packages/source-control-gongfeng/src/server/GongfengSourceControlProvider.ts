@@ -28,9 +28,6 @@ import {
 import * as GongfengApi from "./GongfengApi.ts";
 import * as GongfengCredentials from "./GongfengCredentials.ts";
 
-const INSTALL_HINT =
-  "Add a Tencent Gongfeng access token in Settings → Source control & issues, or set NIPCAT_GONGFENG_TOKEN / GONGFENG_TOKEN.";
-
 const GongfengProjectRaw = Schema.Struct({
   id: Schema.optional(Schema.Number),
   path_with_namespace: Schema.optional(Schema.NullOr(Schema.String)),
@@ -168,7 +165,7 @@ export const makeDiscovery = Effect.gen(function* () {
     type: "api",
     kind: definition.kind,
     label: definition.label,
-    installHint: INSTALL_HINT,
+    installHint: GongfengCredentials.GONGFENG_TOKEN_HINT,
     probeAuth: api.getCurrentUser(GONGFENG_PUBLIC_HOST).pipe(
       Effect.map((user) =>
         providerAuth({

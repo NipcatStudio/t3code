@@ -254,6 +254,9 @@ const INSTALL_HINTS = [
   msg`Install the GitHub command-line tool (${{ cli: "`gh`" }}) via ${{ url: "https://cli.github.com/" }} or your package manager (for example ${{ command: "`brew install gh`" }}).`,
   msg`Install the GitLab command-line tool (${{ cli: "`glab`" }}) from ${{ url: "https://gitlab.com/gitlab-org/cli" }} or your package manager (for example ${{ command: "`brew install glab`" }}).`,
   msg`Install the Azure command-line tools (${{ cli: "`az`" }}), then enable Azure DevOps support with ${{ command: "`az extension add --name azure-devops`" }}.`,
+  msg(
+    "Add a Tencent Gongfeng access token in Settings → Source control & issues, or set NIPCAT_GONGFENG_TOKEN / GONGFENG_TOKEN.",
+  ),
   msg("Add a Bitbucket token in Settings → Source control & issues."),
   msg(
     "Add your Bitbucket server URL and an HTTP access token in Settings → Source control & issues.",
@@ -263,6 +266,53 @@ const INSTALL_HINTS = [
   msg`Install the GitCafe CLI with ${{ install: "`bun install -g @gitcafe/cli`" }}, then run ${{ login: "`cafe auth login --host https://git.cafe/api`" }}, save a token in Settings, or set ${{ variable: "CAFE_TOKEN" }} on the server.`,
   msg`Install the TanStack Source CLI with ${{ install: "`curl -fsSL https://source.tanstack.com/install | sh`" }}, then run ${{ login: "`src auth login --web --hostname source.tanstack.com`" }}, save a token in Settings, or set ${{ variable: "SRC_TOKEN" }} on the server.`,
 ];
+
+const SOURCE_CONTROL_MESSAGES = [
+  ...INSTALL_HINTS,
+  msg(
+    "Tencent Gongfeng rejected the access token. Update it in Settings → Source control & issues.",
+  ),
+  msg("The Tencent Gongfeng access token contains invalid characters."),
+  msg("Tencent Gongfeng returned an unreadable user profile."),
+  msg("Tencent Gongfeng returned an unreadable JSON response."),
+  msg("Tencent Gongfeng returned an unreadable paged list."),
+  msg("A Tencent Gongfeng repository must be named group/project or a remote URL."),
+  msg("Could not read the Gongfeng git remote."),
+  msg("No Tencent Gongfeng repository remote was found."),
+  msg("A Tencent Gongfeng merge request reference must be a number or merge request URL."),
+  msg("Creating repositories on Tencent Gongfeng via API is not supported."),
+  msg("Could not check out the Tencent Gongfeng merge request."),
+  msg("Tencent Gongfeng did not return base and head commit SHAs for this merge request."),
+  msg("Tencent Gongfeng does not support requesting reviewers through this provider."),
+  msg("Tencent Gongfeng does not support comment reactions via API v3."),
+  msg("Tencent Gongfeng does not support resolving review threads via API v3."),
+];
+
+export function sourceControlMessageText(text: string, resolve: M): string {
+  const known = SOURCE_CONTROL_MESSAGES.find((entry) => mSource(entry) === text);
+  if (known !== undefined) return resolve(known);
+  const repo = /^(.+) could not be read\.$/u.exec(text)?.[1];
+  if (repo) return resolve(msg`${{ repo }} could not be read.`);
+  const disallowed = /^Host (.+) is not an allowed Tencent Gongfeng host\./u.exec(text)?.[1];
+  if (disallowed)
+    return resolve(
+      msg`For a self-hosted Gongfeng instance, add ${{ host: disallowed }} to Additional hosts in Settings.`,
+    );
+  const host = /^Could not reach Tencent Gongfeng on (.+)\.$/u.exec(text)?.[1];
+  if (host) return resolve(msg`Could not reach Tencent Gongfeng on ${{ host }}.`);
+  const status = /^Tencent Gongfeng answered HTTP (\d+)\.$/u.exec(text)?.[1];
+  if (status) return resolve(msg`Tencent Gongfeng answered HTTP ${{ status }}.`);
+  const redirect = /^Tencent Gongfeng returned an untrusted redirect \(HTTP (\d+)\)\.$/u.exec(
+    text,
+  )?.[1];
+  if (redirect)
+    return resolve(
+      msg`Tencent Gongfeng returned an untrusted redirect (HTTP ${{ status: redirect }}).`,
+    );
+  const action = /^Tencent Gongfeng does not support the '(.+)' action\.$/u.exec(text)?.[1];
+  if (action) return resolve(msg`Tencent Gongfeng does not support the '${{ action }}' action.`);
+  return text;
+}
 
 /** @public A source-control `installHint`, translated when it is one of the server's fixed hints. */
 export function sourceControlInstallHintText(hint: string, resolve: M = mSource): string {

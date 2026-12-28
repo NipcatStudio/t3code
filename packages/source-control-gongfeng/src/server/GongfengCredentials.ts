@@ -25,6 +25,9 @@ import {
   settings as settingsSchema,
 } from "../shared/definition.ts";
 
+export const GONGFENG_TOKEN_HINT =
+  "Add a Tencent Gongfeng access token in Settings → Source control & issues, or set NIPCAT_GONGFENG_TOKEN / GONGFENG_TOKEN.";
+
 const TOKEN_TTL = Duration.minutes(5);
 const MISSING_TTL = Duration.seconds(10);
 /** Invalid header characters can throw errors that leak the token. */
@@ -43,7 +46,7 @@ export class GongfengNotConfiguredError extends Schema.TaggedError<GongfengNotCo
   { host: Schema.String },
 ) {
   override get message(): string {
-    return `No Tencent Gongfeng credential for ${this.host}: save an access token in Settings → Source control & issues, or set NIPCAT_GONGFENG_TOKEN / GONGFENG_TOKEN.`;
+    return GONGFENG_TOKEN_HINT;
   }
 }
 
@@ -52,7 +55,7 @@ export class GongfengInvalidTokenError extends Schema.TaggedError<GongfengInvali
   { host: Schema.String },
 ) {
   override get message(): string {
-    return `The Tencent Gongfeng token for ${this.host} contains invalid HTTP header characters.`;
+    return "The Tencent Gongfeng access token contains invalid characters.";
   }
 }
 
@@ -86,7 +89,11 @@ export class GongfengCredentials extends Context.Service<
 /** Build the Gongfeng v3 auth header; supports `Bearer ` / `oauth2:` and `PRIVATE-TOKEN`. */
 export function gongfengAuthHeader(
   rawToken: string,
-): { readonly authorization: string } | { readonly "private-token": string } | null {
+):
+  | { readonly authorization: string }
+  | { readonly "private-token": string }
+  | { readonly "oauth-token": string }
+  | null {
   const trimmed = rawToken.trim();
   if (trimmed.length === 0) return null;
   if (/^bearer\s+/iu.test(trimmed)) {
@@ -95,7 +102,7 @@ export function gongfengAuthHeader(
   }
   if (/^oauth2:/iu.test(trimmed)) {
     const value = trimmed.slice("oauth2:".length).trim();
-    return HEADER_SAFE.test(value) ? { authorization: `Bearer ${value}` } : null;
+    return HEADER_SAFE.test(value) ? { "oauth-token": value } : null;
   }
   return HEADER_SAFE.test(trimmed) ? { "private-token": trimmed } : null;
 }

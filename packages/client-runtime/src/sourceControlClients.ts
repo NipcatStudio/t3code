@@ -17,7 +17,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { mSource, msg, type M } from "gt-i18n";
 
-import { sourceControlInstallHintText } from "./contractLabels.ts";
+import { packageFieldText } from "./providerSettingsForm.ts";
+import { sourceControlInstallHintText, sourceControlMessageText } from "./contractLabels.ts";
 
 export {
   isMonochromeSourceControlIcon,
@@ -45,7 +46,9 @@ export function pullRequestAuthenticationSettingsProvider(
   if (
     !isPullRequestUnavailable(failure) ||
     failure.reason !== "cli-unauthenticated" ||
-    (failure.provider !== "bitbucket" && failure.provider !== "bitbucket-data-center")
+    (failure.provider !== "bitbucket" &&
+      failure.provider !== "bitbucket-data-center" &&
+      failure.provider !== "gongfeng")
   ) {
     return undefined;
   }
@@ -104,7 +107,9 @@ export function sourceControlProviderSummary(
   if (item.status !== "available")
     return resolve(msg`Not available on this server: ${{ hint: installHint }}`);
   const { auth } = item;
-  const detail = Option.getOrNull(auth.detail);
+  const detail = Option.getOrNull(
+    Option.map(auth.detail, (value) => sourceControlMessageText(value, resolve)),
+  );
   if (auth.status === "authenticated") {
     const account = Option.getOrNull(auth.account);
     if (account && detail) return resolve(msg`Authenticated as ${{ account }} · ${{ detail }}`);
@@ -113,6 +118,7 @@ export function sourceControlProviderSummary(
     return resolve(msg("Authenticated"));
   }
   if (auth.status === "unauthenticated") {
+    if (item.kind === "gongfeng" && detail) return detail;
     if (!item.executable) return resolve(msg`Available. ${{ hint: installHint }}`);
     if (auth.accounts?.some((entry) => entry.authenticated))
       return detail ?? resolve(msg`Every ${{ provider: item.label }} host is turned off.`);
@@ -128,7 +134,10 @@ export function sourceControlProviderSummary(
 export type SourceControlHostSettings = NonNullable<SourceControlDefinition["settings"]>;
 
 /** The fields a host declares, in its own order, with what its schema says about each. */
-export function sourceControlHostSettingsFields(settings: SourceControlHostSettings) {
+export function sourceControlHostSettingsFields(
+  settings: SourceControlHostSettings,
+  resolve: M = mSource,
+) {
   const order = Schema.resolveAnnotations(settings)?.providerSettingsFormSchema?.order ?? [];
   const position = (key: string) => (order.includes(key) ? order.indexOf(key) : order.length);
   return Object.keys(settings.fields)
@@ -141,9 +150,20 @@ export function sourceControlHostSettingsFields(settings: SourceControlHostSetti
       return [
         {
           key,
-          label: typeof annotations?.title === "string" ? annotations.title : key,
+          label:
+            typeof annotations?.title === "string"
+              ? packageFieldText(annotations.title, resolve)
+              : key,
           description:
-            typeof annotations?.description === "string" ? annotations.description : undefined,
+            typeof annotations?.description === "string"
+              ? packageFieldText(annotations.description, resolve)
+              : undefined,
+          descriptionLink: form.descriptionLink
+            ? {
+                href: form.descriptionLink.href,
+                label: packageFieldText(form.descriptionLink.label, resolve),
+              }
+            : undefined,
           placeholder: form.placeholder,
           secret: form.control === "password",
         },

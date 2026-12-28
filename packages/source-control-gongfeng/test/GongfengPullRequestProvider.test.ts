@@ -259,7 +259,10 @@ describe("GongfengCredentials three-tier chain & host isolation", () => {
         assert.strictEqual(c1.source, "settings");
         assert.strictEqual(Redacted.value(c1.token), "oauth2:settings-secret");
         assert.deepStrictEqual(GongfengCredentials.gongfengAuthHeader(Redacted.value(c1.token)), {
-          authorization: "Bearer settings-secret",
+          "oauth-token": "settings-secret",
+        });
+        assert.deepStrictEqual(GongfengCredentials.gongfengAuthHeader("Bearer token"), {
+          authorization: "Bearer token",
         });
 
         // Tier 2: env wins over file, strictly bound to host
@@ -298,6 +301,33 @@ describe("GongfengCredentials three-tier chain & host isolation", () => {
         assert.strictEqual(c3.source, "file");
         assert.strictEqual(Redacted.value(c3.token), "file-fallback-token");
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("only reports a rejected token after an HTTP 401", () =>
+    Effect.gen(function* () {
+      for (const [token, expected, calls] of [
+        ["", GongfengCredentials.GONGFENG_TOKEN_HINT, 0],
+        ["invalid token", "The Tencent Gongfeng access token contains invalid characters.", 0],
+        [
+          "expired",
+          "Tencent Gongfeng rejected the access token. Update it in Settings → Source control & issues.",
+          1,
+        ],
+      ] as const) {
+        const { layer, sent } = fakeGongfeng(
+          () => ({ status: 401, body: { message: "Unauthorized" } }),
+          { env: {}, settingsToken: token },
+        );
+        const provider = yield* GongfengPullRequestProvider.make.pipe(Effect.provide(layer));
+        const error = yield* Effect.flip(provider.getViewer(target));
+        assert.strictEqual(error.reason, "unauthenticated");
+        assert.strictEqual(
+          provider.unavailableRequirement?.unauthenticated ?? error.detail,
+          expected,
+        );
+        assert.strictEqual(sent.length, calls);
+      }
+    }),
   );
 
   it.effect("invalidates cached credential on HTTP 401 and refreshes from updated file", () =>

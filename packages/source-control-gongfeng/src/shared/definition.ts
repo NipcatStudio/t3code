@@ -104,8 +104,14 @@ export const settings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Access token",
         description:
-          "Private token or OAuth token for Tencent Gongfeng (API v3). Takes precedence over NIPCAT_GONGFENG_TOKEN and GONGFENG_TOKEN.",
-        providerSettingsForm: { control: "password" },
+          "Paste a private token or prefix an OAuth token with oauth2:. This overrides NIPCAT_GONGFENG_TOKEN and GONGFENG_TOKEN.",
+        providerSettingsForm: {
+          control: "password",
+          descriptionLink: {
+            label: "Open Gongfeng token settings",
+            href: "https://git.code.tencent.com/profile/account",
+          },
+        },
       }),
     ),
     extraHosts: TrimmedString.pipe(

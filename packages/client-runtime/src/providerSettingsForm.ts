@@ -109,6 +109,20 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Server URL", msg("Server URL")],
   ["Server password", msg("Server password")],
   ["Access token", msg("Access token")],
+  ["Additional hosts", msg("Additional hosts")],
+  ["Open Gongfeng token settings", msg("Open Gongfeng token settings")],
+  [
+    "Paste a private token or prefix an OAuth token with oauth2:. This overrides NIPCAT_GONGFENG_TOKEN and GONGFENG_TOKEN.",
+    msg(
+      "Paste a private token or prefix an OAuth token with oauth2:. This overrides NIPCAT_GONGFENG_TOKEN and GONGFENG_TOKEN.",
+    ),
+  ],
+  [
+    "Optional comma-separated self-hosted Gongfeng hostnames in addition to git.code.tencent.com.",
+    msg(
+      "Optional comma-separated self-hosted Gongfeng hostnames in addition to git.code.tencent.com.",
+    ),
+  ],
   ["HTTP access token", msg("HTTP access token")],
   ["Atlassian account email", msg("Atlassian account email")],
   ["API token", msg("API token")],

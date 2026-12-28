@@ -473,7 +473,10 @@ export const make = Effect.gen(function* () {
           status: response.status,
           reason: reasonForStatus(response.status),
           detail:
-            problemDetail(response.text) ?? `Tencent Gongfeng answered HTTP ${response.status}.`,
+            response.status === 401
+              ? "Tencent Gongfeng rejected the access token. Update it in Settings → Source control & issues."
+              : (problemDetail(response.text) ??
+                `Tencent Gongfeng answered HTTP ${response.status}.`),
         });
       }),
     );

@@ -1,4 +1,5 @@
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { PullRequestUnavailableError } from "@t3tools/contracts/pullRequest";
 import type {
   PullRequestDetail,
   PullRequestListEntry,
@@ -11,6 +12,7 @@ import { it as effectIt } from "@effect/vitest";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { PullRequestAnswerHandlers } from "@t3tools/client-runtime/state/pull-requests";
 import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -421,6 +423,56 @@ describe("pull request list answers across a reload", () => {
     ]);
     expect(restored?.errors).toEqual([]);
     expect(restored?.nextCursors).toEqual({});
+  });
+
+  it("keeps a failed host scoped even when another environment has no matching rows", () => {
+    const local = EnvironmentId.make("gongfeng-server");
+    const remote = EnvironmentId.make("github-server");
+    const provider = SourceControlProviderKind.make("gongfeng");
+    const failure = new PullRequestUnavailableError({
+      reason: "cli-unauthenticated",
+      provider,
+      listResult: {
+        viewers: {},
+        entries: [],
+        nextCursors: {},
+        truncated: false,
+        providers: [
+          {
+            host: "git.code.tencent.com",
+            kind: provider,
+            configured: false,
+            detail: "Add a token",
+            projectCount: 1,
+            searchesOnHost: false,
+            actions: [],
+          },
+        ],
+        errors: [
+          { projectId: ProjectId.make("private"), projectTitle: "Private", message: "Add a token" },
+        ],
+      },
+    });
+    listAnswers.set(
+      local,
+      Atom.make(
+        AsyncResult.failure(Cause.fail(failure), {
+          previousSuccess: Option.some(AsyncResult.success(answer([]))),
+        }),
+      ),
+    );
+    listAnswers.set(remote, Atom.make(AsyncResult.success({ ...answer([]), errors: [] })));
+    const view = usePullRequestList([
+      { environmentId: local, input },
+      { environmentId: remote, input },
+    ]);
+    expect(view.error).toBeNull();
+    expect(view.failed).toEqual([{ environmentId: local, input }]);
+    expect(view.data?.errors).toMatchObject([{ environmentId: local, message: "Add a token" }]);
+    expect(view.data?.providers.map(({ host }) => host)).toEqual([
+      "git.code.tencent.com",
+      "github.com",
+    ]);
   });
 
   it("names the environment whose list failed while the others' rows still show", () => {

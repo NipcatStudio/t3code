@@ -749,7 +749,7 @@ function SourceControlHostFieldsForm(props: {
   const [generation, setGeneration] = useState(0);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const fields = sourceControlHostSettingsFields(props.settings);
+  const fields = sourceControlHostSettingsFields(props.settings, m);
   const isSet = (key: string) => hasSecret(saved[key]);
   const changed = Object.fromEntries(
     Object.entries(drafts).flatMap(([key, value]) => (value.trim() ? [[key, value.trim()]] : [])),
@@ -814,6 +814,16 @@ function SourceControlHostFieldsForm(props: {
           disabled={locked || Object.keys(changed).length === 0}
           onPress={() => void save(changed)}
         />
+        {fields.map(({ key, descriptionLink }) =>
+          descriptionLink ? (
+            <ActionLine
+              key={key}
+              icon="arrow.up.right"
+              title={descriptionLink.label}
+              onPress={() => openUrl(descriptionLink.href)}
+            />
+          ) : null,
+        )}
         {fields.some((field) => isSet(field.key)) ? (
           <ActionLine
             icon="trash"

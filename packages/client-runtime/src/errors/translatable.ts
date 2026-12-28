@@ -1,5 +1,6 @@
 import { isMsg, mSource, type M, type Msg } from "gt-i18n";
 import * as Schema from "effect/Schema";
+import { sourceControlMessageText } from "../contractLabels.ts";
 
 /** What `msg()` returns: plain text, or an object that carries the text's values or context. */
 export type Marked = string | Msg;
@@ -52,6 +53,19 @@ export function errorDisplayMessage(error: unknown, resolve: M = mSource): strin
   const text = errorI18nMessage(error);
   if (text !== undefined) return resolveMarkedText(text, resolve);
   if (typeof error !== "object" || error === null || !("message" in error)) return null;
+  if ("_tag" in error) {
+    if (error._tag === "PullRequestUnavailableError" && typeof error.message === "string") {
+      return sourceControlMessageText(error.message, resolve);
+    }
+    if (
+      (error._tag === "PullRequestOperationError" || error._tag === "SourceControlProviderError") &&
+      "detail" in error &&
+      typeof error.detail === "string" &&
+      error.detail.includes("Gongfeng")
+    ) {
+      return sourceControlMessageText(error.detail, resolve);
+    }
+  }
   return typeof error.message === "string" && error.message.trim().length > 0
     ? error.message
     : null;
