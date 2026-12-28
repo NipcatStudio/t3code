@@ -18,6 +18,11 @@ on:
         description: "Optional existing workflow run ID to publish artifacts from without rebuilding"
         required: false
         type: string
+      force_cloud_macos:
+        description: "Force GitHub-hosted macos-15 instead of dispatching private Mac Air builder"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: nipcat-release-${{ github.ref }}
@@ -161,10 +166,46 @@ jobs:
           path: release-upload/*
           if-no-files-found: error
 
+  dispatch_mac_private:
+    name: Dispatch Private Mac Air Builder
+    needs: [prepare]
+    if: inputs.publish_from_run_id == '' && inputs.force_cloud_macos != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      dispatched: ${{ steps.dispatch.outputs.dispatched }}
+    steps:
+      - name: Dispatch t3code-macos-backfill to private builder repo
+        id: dispatch
+        shell: bash
+        env:
+          BUILDER_REPO: ${{ secrets.NIPCAT_MAC_BUILDER_REPO }}
+          BUILDER_TOKEN: ${{ secrets.NIPCAT_MAC_BUILDER_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.ref }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BUILDER_TOKEN" ]]; then
+            echo "NIPCAT_MAC_BUILDER_TOKEN not configured; falling back to GitHub-hosted macOS runner."
+            echo "dispatched=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          target_repo="${BUILDER_REPO:-NipcatStudio/orca-mac-runner}"
+          GH_TOKEN="$BUILDER_TOKEN" gh api \
+            -X POST "repos/${target_repo}/dispatches" \
+            -f event_type="t3code-macos-backfill" \
+            -f "client_payload[source_repo]=${GITHUB_REPOSITORY}" \
+            -f "client_payload[tag]=${TAG}" \
+            -f "client_payload[version]=${VERSION}" \
+            -f "client_payload[commit_sha]=${COMMIT_SHA}"
+          echo "Dispatched t3code-macos-backfill for ${TAG} (${COMMIT_SHA}) to ${target_repo}."
+          echo "dispatched=true" >> "$GITHUB_OUTPUT"
+
   build_mac:
     name: Build macOS arm64 DMG
-    needs: [prepare]
-    if: inputs.publish_from_run_id == ''
+    needs: [prepare, dispatch_mac_private]
+    if: inputs.publish_from_run_id == '' && (inputs.force_cloud_macos == true || needs.dispatch_mac_private.outputs.dispatched != 'true')
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -245,7 +286,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [prepare, build_win, build_mac]
+    needs: [prepare, dispatch_mac_private, build_win, build_mac]
     if: always() && needs.prepare.result == 'success' && (inputs.publish_from_run_id != '' || needs.build_win.result == 'success' || needs.build_mac.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -306,6 +347,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           WIN_RESULT: ${{ needs.build_win.result }}
           MAC_RESULT: ${{ needs.build_mac.result }}
+          MAC_DISPATCHED: ${{ needs.dispatch_mac_private.outputs.dispatched }}
         run: |
           set -euo pipefail
           extra_flags=()
@@ -313,9 +355,13 @@ jobs:
             extra_flags+=(--prerelease)
           fi
           win_line="${WIN_STATUS:-$WIN_RESULT}"
-          mac_line="${MAC_STATUS:-$MAC_RESULT}"
+          if [[ "${MAC_DISPATCHED:-}" == "true" ]]; then
+            mac_line="dispatched to private Mac Air builder (backfilling to this release)"
+          else
+            mac_line="${MAC_STATUS:-$MAC_RESULT}"
+          fi
           base_ver="${RELEASE_VERSION%%-*}"
-          notes="$(printf 'T3 Code %s — upstream T3 Code v%s with native Tencent Gongfeng (API v3) forge provider, single-project linked-worktree guardrail & --worktree-path CLI support, tracked-folder PR routing, and cross-machine zero-CORS Review Kit auto-reveal.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG/ZIP: %s\n' "$RELEASE_VERSION" "$base_ver" "$win_line" "$mac_line")"
+          notes="$(printf 'T3 Code %s — upstream T3 Code v%s with native Tencent Gongfeng (API v3) forge provider, single-project linked-worktree guardrail & --worktree-path CLI support, tracked-folder PR routing, cross-machine zero-CORS Review Kit auto-reveal, and native Hand off to OrcaBot.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG/ZIP: %s\n' "$RELEASE_VERSION" "$base_ver" "$win_line" "$mac_line")"
           if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist-release/* -R "$GITHUB_REPOSITORY" --clobber
           else
