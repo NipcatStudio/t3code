@@ -10,6 +10,7 @@ import type { M } from "gt-i18n";
 import {
   collectExternalUsageLinks as collectExternalUsageLinksWith,
   collectLimitNotices as collectLimitNoticesWith,
+  collectMagpieUsage,
   cursorUsageWindowDetails as cursorUsageWindowDetailsBase,
   type LimitPool,
   type LimitPresentations,
@@ -21,6 +22,40 @@ import {
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+export function magpieCards(presentations: LimitPresentations, m: M) {
+  const time = (at: string) =>
+    new Intl.DateTimeFormat(undefined, {
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(Date.parse(at));
+  return collectMagpieUsage(presentations).map(({ key, label, balance, today, latest }) => {
+    const prefix = today?.partial ? "≥ " : "";
+    const missing = m(msg("Unavailable"));
+    return {
+      key,
+      heading: label ? `Codex · Magpie · ${label}` : "Codex · Magpie",
+      rows: [
+        {
+          label: m(msg("Last successful request")),
+          value: latest ? `${latest.route} · ${time(latest.at)}` : missing,
+        },
+        {
+          label: m(msg("CRS balance")),
+          value: balance ? `$${balance.usd.toFixed(2)} · ${time(balance.at)}` : missing,
+        },
+        {
+          label: m(msg("CRS + CRS-Video today")),
+          value: today
+            ? `${prefix}${today.requests.toLocaleString()} ${m(msg("requests"))} · ${prefix}${today.tokens.toLocaleString()} tokens`
+            : missing,
+        },
+      ],
+    };
+  });
+}
 
 const CURSOR_USAGE_WINDOW_COPY: Readonly<
   Record<string, { readonly label: string | Msg; readonly description: string }>

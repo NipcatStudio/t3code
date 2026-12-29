@@ -45,10 +45,30 @@ export const ServerProviderResetCredits = Schema.Struct({
 });
 export type ServerProviderResetCredits = typeof ServerProviderResetCredits.Type;
 
+export const MagpieUsage = Schema.Struct({
+  balance: Schema.optional(Schema.Struct({ usd: Schema.Finite, at: IsoDateTime })),
+  today: Schema.optional(
+    Schema.Struct({
+      requests: NonNegativeInt,
+      tokens: NonNegativeInt,
+      partial: Schema.Boolean,
+    }),
+  ),
+  latest: Schema.optional(
+    Schema.Struct({
+      route: Schema.Literals(["ChatGPT", "CRS", "CRS-Video"]),
+      at: IsoDateTime,
+    }),
+  ),
+});
+export type MagpieUsage = typeof MagpieUsage.Type;
+
 /** Clear bars for unavailable accounts; retain last good bars after a failed probe. */
 export const ServerProviderUsageLimits = Schema.Struct({
   checkedAt: IsoDateTime,
   windows: ForwardCompatibleArray(ServerProviderUsageWindow),
+  /** These windows describe the signed-in account, not the capacity of the gateway. */
+  magpie: Schema.optional(MagpieUsage),
   /** A $0 monthly spend cap has no percentage, so it cannot be a window. */
   zeroSpendCap: Schema.optional(Schema.Boolean),
   credentialFingerprint: Schema.optional(TrimmedNonEmptyString),

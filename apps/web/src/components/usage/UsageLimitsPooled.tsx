@@ -48,6 +48,7 @@ import { PaceIcon, ResetCreditDialog, barColor, usePaceMark, useResetCredit } fr
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
+  magpieCards,
   cursorUsageWindowDetails,
   formatDuration,
   formatResetsIn,
@@ -825,6 +826,9 @@ function PoolSection({
             iconClassName="size-4 text-foreground/80"
           />
           {label}
+          {pool.driver === "codex" && pool.accounts.some((account) => account.limits.magpie) ? (
+            <span className="text-muted-foreground">{"ChatGPT"}</span>
+          ) : null}
         </h2>
         {links.map((link) => (
           <ExternalUsageInfo key={`${link.driver}:${link.url}`} link={link} />
@@ -862,6 +866,7 @@ export function UsageLimitsPooled({
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
   const quotaSources = collectHttpQuotaSources(presentations);
+  const gateways = magpieCards(presentations, m);
   const notices = collectLimitNotices(presentations, m);
   const externalLinks = collectExternalUsageLinks(presentations, m);
   const unplacedLinks = externalLinks.filter(
@@ -870,6 +875,7 @@ export function UsageLimitsPooled({
   return (
     <div className="flex flex-col gap-8">
       {pools.length === 0 &&
+      gateways.length === 0 &&
       notices.length === 0 &&
       externalLinks.length === 0 &&
       quotaSources.length === 0 ? (
@@ -902,6 +908,19 @@ export function UsageLimitsPooled({
           ) : null
         }
       </Popover>
+      {gateways.map((gateway) => (
+        <section key={gateway.key} className="space-y-3 rounded-xl border p-4">
+          <h2 className="text-sm font-medium">{gateway.heading}</h2>
+          <dl className="space-y-2 text-sm">
+            {gateway.rows.map((row) => (
+              <div key={row.label} className="flex flex-wrap justify-between gap-x-4 gap-y-1">
+                <dt className="text-muted-foreground">{row.label}</dt>
+                <dd className="font-medium tabular-nums">{row.value}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      ))}
       {quotaSources.map((source) => (
         <section key={source.key} className="space-y-3 rounded-xl border p-4">
           <h2 className="text-sm font-medium">{source.label}</h2>

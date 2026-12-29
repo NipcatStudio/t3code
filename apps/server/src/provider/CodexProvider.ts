@@ -55,6 +55,8 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
+import type { MagpieUsage } from "@t3tools/contracts/providerUsageLimits";
+import { isLocalMagpie, readMagpieUsage } from "./magpieUsage.ts";
 import {
   codexRateLimitsFailureMessage,
   codexRateLimitsToLimits,
@@ -140,6 +142,21 @@ export const codexRoutesSpendNativeQuota = (
 ): boolean =>
   account.requiresOpenaiAuth && account.account?.type !== "apiKey" && routesToNativeOpenai(config);
 
+const magpieForLogin = Effect.fn("CodexProvider.magpieForLogin")(function* (
+  account: CodexSchema.V2GetAccountResponse,
+  config: unknown,
+  access?: Effect.Effect<boolean>,
+) {
+  if (
+    account.account?.type !== "chatgpt" ||
+    !access ||
+    !isLocalMagpie(codexCustomEndpoint(config), config) ||
+    !(yield* access)
+  )
+    return undefined;
+  return yield* readMagpieUsage();
+});
+
 const CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER = "2 seconds" as const;
 const CODEX_CATALOG_REFRESH_TIMEOUT_MS = 3_000;
 const CODEX_CONFIG_PROBE_TIMEOUT_MS = 3_000;
@@ -165,6 +182,7 @@ export interface CodexAppServerProviderSnapshot {
   readonly endpoint?: string | undefined;
   readonly endpointUnknown?: boolean | undefined;
   readonly nativeUsage?: boolean;
+  readonly magpie?: MagpieUsage | undefined;
   readonly rateLimits?: CodexRateLimitsProbe;
   readonly version: string | undefined;
   readonly models: ReadonlyArray<ServerProviderModel> | undefined;
@@ -807,6 +825,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly skipNativeUsage?: boolean;
+  readonly usageAccess?: Effect.Effect<boolean> | undefined;
   readonly startupWorkScope: Scope.Scope;
 }) {
   const spawnedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -862,23 +881,27 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
         CODEX_CONFIG_PROBE_TIMEOUT_MS,
       ).pipe(
         Effect.catch(() => Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined))),
-        Effect.flatMap((config) => {
-          // Only a confirmed native route may probe or publish the login's quota.
-          const nativeUsage =
-            !input.skipNativeUsage &&
-            config !== undefined &&
-            codexRoutesSpendNativeQuota(accountResponse, config.config);
-          const readUsage: Effect.Effect<CodexRateLimitsProbe | undefined> = nativeUsage
-            ? readCodexRateLimits(client, deadlineMs)
-            : Effect.undefined;
-          return readUsage.pipe(
-            Effect.map((rateLimits) => ({
-              config: config?.config,
-              nativeUsage,
-              rateLimits,
-            })),
-          );
-        }),
+        Effect.flatMap(
+          Effect.fnUntraced(function* (config) {
+            const nativeUsage =
+              !input.skipNativeUsage &&
+              config !== undefined &&
+              codexRoutesSpendNativeQuota(accountResponse, config.config);
+            const magpie = input.skipNativeUsage
+              ? undefined
+              : yield* magpieForLogin(accountResponse, config?.config, input.usageAccess);
+            const readUsage: Effect.Effect<CodexRateLimitsProbe | undefined> =
+              nativeUsage || magpie ? readCodexRateLimits(client, deadlineMs) : Effect.undefined;
+            return yield* readUsage.pipe(
+              Effect.map((rateLimits) => ({
+                config: config?.config,
+                nativeUsage,
+                magpie,
+                rateLimits,
+              })),
+            );
+          }),
+        ),
       ),
       withCodexDiscoveryDeadline(
         client.request("configRequirements/read", undefined),
@@ -892,7 +915,8 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     ],
     { concurrency: "unbounded" },
   );
-  const [skillsResponse, models, { config, nativeUsage, rateLimits }, requirements] = discovery;
+  const [skillsResponse, models, { config, nativeUsage, magpie, rateLimits }, requirements] =
+    discovery;
 
   const cyberAccess = Option.getOrUndefined(decodeCodexCyberAccessConfig(config));
   return {
@@ -901,6 +925,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     // A config that could not be read cannot rule out a custom endpoint.
     endpointUnknown: config === undefined,
     nativeUsage,
+    magpie,
     ...(rateLimits ? { rateLimits } : {}),
     version,
     models,
@@ -999,7 +1024,7 @@ export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(fu
     const keys = Array.from(yield* RcMap.keys(helpers));
     yield* Effect.forEach(keys, (key) => RcMap.invalidate(helpers, key), { discard: true });
   });
-  const withClient = Effect.fn("CodexAppServerHelper.withClient")(function* <A, E>(
+  const withClient = Effect.fn("CodexAppServerHelper.withClient")(function* <A, E, R>(
     input: {
       readonly binaryPath: string;
       readonly homePath?: string | undefined;
@@ -1008,7 +1033,7 @@ export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(fu
     },
     use: (
       opened: Effect.Success<ReturnType<typeof withCodexAppServerClient>>,
-    ) => Effect.Effect<A, E>,
+    ) => Effect.Effect<A, E, R>,
   ) {
     const launch = {
       binaryPath: input.binaryPath,
@@ -1052,6 +1077,7 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
 export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function* (input: {
   readonly helper: Effect.Success<ReturnType<typeof makeCodexAppServerHelper>>;
   readonly codexSettings: CodexSettings;
+  readonly usageAccess?: Effect.Effect<boolean>;
   readonly environment?: NodeJS.ProcessEnv;
 }) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
@@ -1099,7 +1125,12 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
             ...(baseAuth ? { auth: baseAuth } : {}),
           };
         }
-        if (!codexRoutesSpendNativeQuota(accountResponse, configResponse.config)) {
+        const magpie = yield* magpieForLogin(
+          accountResponse,
+          configResponse.config,
+          input.usageAccess,
+        );
+        if (!magpie && !codexRoutesSpendNativeQuota(accountResponse, configResponse.config)) {
           return {
             usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
             ...(baseAuth ? { auth: baseAuth } : {}),
@@ -1108,23 +1139,29 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
         const rateLimits = yield* readCodexRateLimits(client, deadlineMs);
         if ("failure" in rateLimits) {
           return {
-            usageLimits: makeUnavailableUsageLimits({
-              checkedAt,
-              reason: "probeFailed",
-              message: rateLimits.failure,
-            }),
+            usageLimits: {
+              ...makeUnavailableUsageLimits({
+                checkedAt,
+                reason: "probeFailed",
+                message: rateLimits.failure,
+              }),
+              magpie,
+            },
             ...(baseAuth ? { auth: baseAuth } : {}),
           };
         }
         const workspaceId = rateLimits.accountId?.trim() || undefined;
         const label = codexAccountAuthLabel(accountResponse.account, rateLimits.snapshot.planType);
         return {
-          usageLimits: codexRateLimitsToLimits({
-            snapshot: rateLimits.snapshot,
-            rateLimitsByLimitId: rateLimits.rateLimitsByLimitId,
-            resetCredits: rateLimits.resetCredits,
-            checkedAt,
-          }),
+          usageLimits: {
+            ...codexRateLimitsToLimits({
+              snapshot: rateLimits.snapshot,
+              rateLimitsByLimitId: rateLimits.rateLimitsByLimitId,
+              resetCredits: rateLimits.resetCredits,
+              checkedAt,
+            }),
+            magpie,
+          },
           auth: {
             ...(email ? { email } : {}),
             ...(workspaceId ? { workspaceId } : {}),
@@ -1265,6 +1302,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     readonly cwd: string;
     readonly environment?: NodeJS.ProcessEnv;
     readonly skipNativeUsage?: boolean;
+    readonly usageAccess?: Effect.Effect<boolean> | undefined;
     readonly startupWorkScope: Scope.Scope;
   }) => Effect.Effect<
     CodexAppServerProviderSnapshot,
@@ -1273,6 +1311,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   > = probeCodexAppServerProvider,
   environment?: NodeJS.ProcessEnv,
   managedAuth?: ServerProvider["auth"],
+  usageAccess?: Effect.Effect<boolean>,
 ): Effect.fn.Return<
   ServerProviderDraft,
   ServerSettingsError,
@@ -1312,6 +1351,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     cwd: process.cwd(),
     environment: resolvedEnvironment,
     ...(managedAuth ? { skipNativeUsage: true } : {}),
+    ...(usageAccess ? { usageAccess } : {}),
     // The provider's scope, not the probe's: it outlives this check and closes on shutdown.
     startupWorkScope: yield* Scope.Scope,
   }).pipe(
@@ -1383,7 +1423,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       );
   // Sign-in guidance still applies when Codex itself says it needs an OpenAI login.
   const usageLimits =
-    !snapshot.nativeUsage && !accountStatus.message
+    !snapshot.nativeUsage && !snapshot.magpie && !accountStatus.message
       ? makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" })
       : snapshot.rateLimits === undefined || "failure" in snapshot.rateLimits
         ? makeUnavailableUsageLimits({
@@ -1427,7 +1467,13 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         : snapshot.models === undefined
           ? { message: "Codex did not return its model catalog in time." }
           : {}),
-      ...(managedAuth ? {} : { usageLimits }),
+      ...(managedAuth
+        ? {}
+        : {
+            usageLimits: snapshot.magpie
+              ? { ...usageLimits, magpie: snapshot.magpie }
+              : usageLimits,
+          }),
     },
   });
 });

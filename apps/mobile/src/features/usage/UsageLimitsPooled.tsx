@@ -18,6 +18,7 @@ import {
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
+  magpieCards,
   cursorUsageWindowDetails,
 } from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react-native";
@@ -584,12 +585,14 @@ export function UsageLimitsSection({
   const quotaSources = collectHttpQuotaSources(selected);
   const m = useMessages();
   const notices = collectLimitNotices(selected, m);
+  const gateways = magpieCards(selected, m);
   const externalLinks = collectExternalUsageLinks(selected, m);
   const colors = useProviderColors();
   const gt = useGT();
   return (
     <View className="gap-4">
       {pools.length === 0 &&
+      gateways.length === 0 &&
       notices.length === 0 &&
       failedLabels.length === 0 &&
       externalLinks.length === 0 &&
@@ -600,6 +603,17 @@ export function UsageLimitsSection({
             : gt`No provider on the selected environments reports subscription limits.`}
         </Text>
       ) : null}
+      {gateways.map((gateway) => (
+        <View key={gateway.key} className="gap-3 rounded-[24px] bg-grouped-card p-4">
+          <Text className="text-base font-t3-medium text-foreground">{gateway.heading}</Text>
+          {gateway.rows.map((row) => (
+            <View key={row.label} className="gap-1">
+              <Text className="text-sm text-foreground-muted">{row.label}</Text>
+              <Text className="text-sm font-t3-medium text-foreground">{row.value}</Text>
+            </View>
+          ))}
+        </View>
+      ))}
       {quotaSources.map((source) => (
         <View key={source.key} className="gap-3 rounded-[24px] bg-grouped-card p-4">
           <Text className="text-base font-t3-medium text-foreground">{source.label}</Text>

@@ -59,6 +59,7 @@ export function exhaustedUsageWindow(
   now: number,
   model?: string | null,
 ) {
+  if (provider?.usageLimits?.magpie) return undefined;
   const windows = planUsageWindows(provider?.driver, provider?.usageLimits?.windows ?? []);
   // Claude's monthly spend cap covers extra usage when the account has plan windows.
   const hasClaudePlanWindows =
@@ -401,6 +402,24 @@ export interface LimitAccount {
     readonly input: ProviderConsumeResetCreditInput;
   } | null;
   readonly limits: ServerProviderUsageLimits;
+}
+
+export function collectMagpieUsage(presentations: LimitPresentations) {
+  return [...presentations].flatMap(([key, presentation]) => {
+    const newest = providersWithLimits(presentation.serverConfig?.providers ?? [])
+      .map((provider) => provider.usageLimits)
+      .filter((limits) => limits?.magpie)
+      .sort((a, b) => (b?.checkedAt ?? "").localeCompare(a?.checkedAt ?? ""))[0];
+    return newest?.magpie
+      ? [
+          {
+            key,
+            label: presentations.size > 1 ? presentation.entry.target.label : null,
+            ...newest.magpie,
+          },
+        ]
+      : [];
+  });
 }
 
 export function collectHttpQuotaSources(presentations: Parameters<typeof collectLimitAccounts>[0]) {

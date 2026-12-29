@@ -2537,6 +2537,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
   hooks: Pick<
     CodexAdapterOptions,
     | "onUsageLimits"
+    | "lastRoute"
     | "usageLogin"
     | "resolveRuntime"
     | "compatibility"
@@ -2607,6 +2608,7 @@ export interface CodexAdapterOptions {
   readonly environment: NodeJS.ProcessEnv;
   readonly clientFactory: CodexAppServerClientFactoryShape;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
+  readonly lastRoute?: (threadId: string, since: number) => Effect.Effect<string | undefined>;
   readonly usageLogin?: () => { readonly account: string };
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
@@ -4148,7 +4150,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           nativeItemId: string,
           title: string,
           message: string,
-          level?: "warning",
+          level?: "warning" | "info",
         ) {
           const { ordinal, startedAt } = yield* resolveItemPosition(context, nativeItemId);
           yield* emitProviderEvent({
@@ -8663,6 +8665,27 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 (goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
                   (activation !== undefined && !activation.stopped));
               const executedModel = reportedTurnModel(nativeThreadId ?? "", input.nativeTurnId);
+              if (
+                nativeThreadId &&
+                input.context.subagent === null &&
+                input.status === "completed" &&
+                !holdsForGoal &&
+                adapterOptions.lastRoute
+              ) {
+                const route = yield* adapterOptions.lastRoute(
+                  nativeThreadId,
+                  DateTime.toEpochMillis(input.context.startedAt),
+                );
+                if (route) {
+                  yield* emitSystemNotice(
+                    input.context,
+                    `magpie-route:${input.nativeTurnId}`,
+                    `Magpie · ${route}`,
+                    executedModel ?? input.context.input.modelSelection.model,
+                    "info",
+                  );
+                }
+              }
               const completedTurn: OrchestrationV2ProviderTurn = {
                 id: input.context.providerTurnId,
                 providerThreadId: input.context.providerThread.id,

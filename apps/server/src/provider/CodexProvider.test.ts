@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { crsBalance, isLocalMagpie, summarizeMagpie } from "./magpieUsage.ts";
 
 import {
   applyPreferredCodexDefaultModel,
@@ -445,6 +446,39 @@ it("reports native quota only for an OpenAI login on a native route", () => {
   );
   assert.strictEqual(codexCustomEndpoint({ openai_base_url: "https://chatgpt.com/x" }), undefined);
   assert.strictEqual(codexCustomEndpoint({}), undefined);
+});
+
+it("keeps Magpie routes scoped to the completed Codex session and counts successful relay calls", () => {
+  const config = { model_catalog_json: "C:\\Users\\test\\.codex\\magpie-desktop-models.json" };
+  assert.isTrue(isLocalMagpie("http://127.0.0.1:3425", config));
+  assert.isFalse(isLocalMagpie("https://remote.example", config));
+  assert.isFalse(isLocalMagpie("http://127.0.0.1:3425", {}));
+  const at = "2026-12-30T00:00:00.000Z";
+  const base = { agent: "codex", native_session: "A", status: 200, t: at, provider: "crs" };
+  const text =
+    [
+      { ...base, t: "2026-12-29T23:59:59Z" },
+      { ...base, provider: "codex", status: 502 },
+      { ...base, in: 2, out: 3, cache_read: 10 },
+      { ...base, provider: "codex", native_session: "B", t: "2026-12-30T00:01:00Z" },
+      { ...base, provider: "crs-video", status: 499 },
+    ]
+      .map((row) => JSON.stringify(row))
+      .join("\n") + "\n{";
+  const result = summarizeMagpie(text, Date.parse(at), true);
+  assert.deepStrictEqual(result.today, { requests: 1, tokens: 15, partial: false });
+  assert.strictEqual(result.latest?.route, "ChatGPT");
+  assert.strictEqual(summarizeMagpie(text, Date.parse(at), true, "A").latest?.route, "CRS");
+  assert.isUndefined(summarizeMagpie(text, Date.parse(at) + 1, true, "A").latest);
+  assert.deepStrictEqual(
+    crsBalance(
+      JSON.stringify({
+        "crs|gpt": [{ at, amount: 12.5 }],
+        "crs|ds": [{ at, amount: 12.5 }],
+      }),
+    ),
+    { at, usd: 12.5 },
+  );
 });
 
 it("offers only the modes whose sandbox Codex's managed requirements allow", () => {

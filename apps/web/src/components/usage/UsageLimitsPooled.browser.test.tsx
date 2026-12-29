@@ -46,6 +46,43 @@ function claude(instanceId: string, usedPercent: number, resetsAt: string): Serv
   };
 }
 
+it("shows one ChatGPT pool across devices and a separate local Magpie balance", async () => {
+  const login = {
+    ...claude("codex", 16, "2026-01-07T00:00:00.000Z"),
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex",
+  };
+  const magpie = {
+    balance: { usd: 211.526, at: login.checkedAt },
+    latest: { route: "CRS" as const, at: login.checkedAt },
+    today: { requests: 70, tokens: 9483873, partial: false },
+  };
+  const local = { ...login, usageLimits: { ...login.usageLimits!, magpie } };
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <UsageLimitsPooled
+        now={now}
+        presentations={
+          new Map([
+            [
+              EnvironmentId.make("local"),
+              { entry: { target: { label: "Windows" } }, serverConfig: { providers: [local] } },
+            ],
+            [
+              EnvironmentId.make("remote"),
+              { entry: { target: { label: "Mac" } }, serverConfig: { providers: [login] } },
+            ],
+          ])
+        }
+      />
+    </RegistryContext.Provider>,
+  );
+  await expect.element(screen.getByText(/\$211\.53/)).toBeVisible();
+  await expect.element(screen.getByText(/70 requests/)).toBeVisible();
+  await expect.element(screen.getByText(/^CRS · /)).toBeVisible();
+  expect(screen.getByRole("button", { name: /84% left/ }).all()).toHaveLength(1);
+});
+
 it.each([
   ["default account resets first", "2026-01-03T00:00:00.000Z", "2026-01-07T00:00:00.000Z"],
   ["second account resets first", "2026-01-07T00:00:00.000Z", "2026-01-03T00:00:00.000Z"],

@@ -80,6 +80,7 @@ export function usageProbeTime(provider: ServerProvider, field: "usage" | "works
 
 export function usageReports(provider: ServerProvider): UsageReport[] {
   const limits = provider.usageLimits;
+  if (limits?.magpie) return [];
   if (!limits) return [provider];
   const probe = probes.get(limits.windows);
   if (probe === undefined) return [provider];
@@ -100,7 +101,11 @@ export function applyUsageLimitsUpdate(input: {
   readonly checkedAt: string;
 }): ServerProviderUsageLimits | undefined {
   const { previous, update } = input;
-  if (update.windows.length === 0 || previous?.unavailable?.reason === "unsupported") {
+  if (
+    previous?.magpie ||
+    update.windows.length === 0 ||
+    previous?.unavailable?.reason === "unsupported"
+  ) {
     return previous;
   }
   const merged = new Map(previous?.windows.map((window) => [window.id, window] as const));
@@ -181,7 +186,9 @@ export function resolveUsageLimitsAfterProbe(input: {
     (published.unavailable.reason !== "probeFailed" || previous === undefined)
   )
     return probed;
-  if (probed?.unavailable?.reason === "probeFailed") return published;
+  if (probed?.unavailable?.reason === "probeFailed") {
+    return probed.magpie && published.magpie ? { ...published, magpie: probed.magpie } : published;
+  }
   if (
     probed &&
     !probed.unavailable &&

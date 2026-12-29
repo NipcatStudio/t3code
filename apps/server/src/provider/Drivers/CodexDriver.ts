@@ -55,6 +55,7 @@ import {
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
+import { readMagpieRoute } from "../magpieUsage.ts";
 import type { ProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import {
@@ -212,6 +213,7 @@ export const CodexDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    usageAccess = Effect.succeed(false),
     config,
   }) {
     if (config.setupMode === "managed")
@@ -321,6 +323,17 @@ export const CodexDriver: ProviderDriver<
           },
           {
             onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+            lastRoute: Effect.fn("CodexDriver.lastRoute")(
+              function* (threadId: string, since: number) {
+                if (!(yield* usageAccess) || !(yield* snapshot.getSnapshot).usageLimits?.magpie)
+                  return undefined;
+                return yield* readMagpieRoute(threadId, since);
+              },
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, pathService),
+              Effect.timeoutOption("200 millis"),
+              Effect.map(Option.getOrUndefined),
+            ),
             usageLogin: () => login,
             models: Effect.suspend(() => snapshot.getSnapshot).pipe(
               Effect.map((value) => value.models),
@@ -336,9 +349,13 @@ export const CodexDriver: ProviderDriver<
     const checkProvider = modelCatalog.refreshInBackground.pipe(
       Effect.andThen(
         Effect.zipWith(
-          checkCodexProviderStatus(effectiveConfig, undefined, processEnv).pipe(
-            Effect.provideService(Scope.Scope, providerScope),
-          ),
+          checkCodexProviderStatus(
+            effectiveConfig,
+            undefined,
+            processEnv,
+            undefined,
+            usageAccess,
+          ).pipe(Effect.provideService(Scope.Scope, providerScope)),
           currentCatalog,
           (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
           { concurrent: true },
@@ -354,8 +371,13 @@ export const CodexDriver: ProviderDriver<
     const checkUsageLimits = probeCodexUsageLimits({
       helper: codexHelper,
       codexSettings: effectiveConfig,
+      usageAccess,
       environment: processEnv,
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, pathService),
+    );
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
       resolveMaintenance,

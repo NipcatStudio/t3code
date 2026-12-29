@@ -18,6 +18,7 @@ import {
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
+  magpieCards,
   cursorUsageWindowDetails,
 } from "@t3tools/shared/usageLimitsCopy";
 import * as Atom from "effect/reactivity/Atom";
@@ -631,12 +632,14 @@ export function useUsageLimitBlocks(props: {
     const selected = selectPresentations(presentations, selectedEnvironmentIds);
     const pools = collectLimitPools(collectLimitAccounts(selected), now);
     const quotaSources = collectHttpQuotaSources(selected);
+    const gateways = magpieCards(selected, m);
     const notices = collectLimitNotices(selected, m);
     const externalLinks = collectExternalUsageLinks(selected, m);
     const blocks: { readonly key: string; readonly node: ReactNode; readonly signature: string }[] =
       [];
     if (
       pools.length === 0 &&
+      gateways.length === 0 &&
       notices.length === 0 &&
       failedLabels.length === 0 &&
       externalLinks.length === 0 &&
@@ -664,6 +667,34 @@ export function useUsageLimitBlocks(props: {
         ),
       });
       return blocks;
+    }
+    for (const gateway of gateways) {
+      blocks.push({
+        key: `limits:magpie:${gateway.key}`,
+        signature: JSON.stringify(gateway),
+        node: (
+          <View layout={CARD_SLOT_LAYOUT}>
+            <View
+              layout={{ gap: 12, padding: 16 }}
+              style={{ background: theme.groupedCard, cornerRadius: 24 }}
+            >
+              <Text fontSize={16} fontWeight="medium" color={theme.foreground}>
+                {gateway.heading}
+              </Text>
+              {gateway.rows.map((row) => (
+                <View key={row.label} layout={{ gap: 4 }}>
+                  <Text fontSize={14} color={theme.secondary}>
+                    {row.label}
+                  </Text>
+                  <Text fontSize={14} color={theme.foreground}>
+                    {row.value}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
+        ),
+      });
     }
     for (const source of quotaSources) {
       blocks.push({
@@ -701,6 +732,8 @@ export function useUsageLimitBlocks(props: {
     now,
     m,
     failedLabels,
+    theme.groupedCard,
+    theme.foreground,
     theme.secondary,
     environmentIds,
   ]);

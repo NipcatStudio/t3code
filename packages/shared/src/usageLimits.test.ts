@@ -74,6 +74,16 @@ describe("new thread model fallback", () => {
   };
   it.each([
     ["exhausted default", {}, fallback],
+    [
+      "Magpie still has a relay when ChatGPT is exhausted",
+      {
+        providers: [
+          { ...limited, usageLimits: { ...limited.usageLimits!, magpie: {} } },
+          available,
+        ],
+      },
+      selection,
+    ],
     ["explicit selection", { explicitSelection: selection }, selection],
     ["expired window", { now: Date.parse("2026-09-04T00:00:00Z") }, selection],
     [
