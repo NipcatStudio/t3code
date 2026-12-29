@@ -4979,7 +4979,7 @@
   "6b5a842b9a928655": "Ajouter des exigences",
   "f4432488b1298811": "Ouvrir le fil de retour",
   "1cd11ada997a2313": "Reprendre dans un fil isolé",
-  "2e77a29f6ed897ed": "Transmis. Bridge 0.1.3 ne fournit pas les auteurs des événements. La confirmation automatique est donc indisponible.",
+  "4d1ae7dfa3762214": "Transmis. En attente d'une confirmation vérifiée du Bot (nécessite Bridge 0.1.4+ pour les auteurs d'événements).",
   "bb9e76490da86da8": "Déverrouiller la saisie",
   "f2c329d1d08a4ab4": "Instantané partiel. Les fichiers non suivis et les changements dans les sous-modules sont exclus.",
   "bba1c4c5b6fcad1b": "Activité de l’élément",

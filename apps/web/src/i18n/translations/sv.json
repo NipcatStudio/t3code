@@ -4706,7 +4706,7 @@
   "6b5a842b9a928655": "Lägg till krav",
   "f4432488b1298811": "Öppna återgångstråden",
   "1cd11ada997a2313": "Ta tillbaka i isolerad tråd",
-  "2e77a29f6ed897ed": "Levererat. Bridge 0.1.3 utelämnar händelsernas författare, så bekräftelsen kan inte verifieras automatiskt.",
+  "4d1ae7dfa3762214": "Levererat. Väntar på verifierad Bot-bekräftelse (kräver Bridge 0.1.4+ för händelseförfattare).",
   "bb9e76490da86da8": "Lås upp inmatningen",
   "f2c329d1d08a4ab4": "Ofullständig ögonblicksbild. Ospårade filer och ändringar i undermoduler ingår inte.",
   "bba1c4c5b6fcad1b": "Ärendeaktivitet",

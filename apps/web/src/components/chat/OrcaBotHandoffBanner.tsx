@@ -267,7 +267,7 @@ export function useOrcaBotHandoffBanner(
             </div>
           ) : null}
           {status.itemNumber !== null && !status.ackVerified && !status.returnRequested ? (
-            <div>{gt`Delivered. Bridge 0.1.3 omits event authors, so automatic confirmation is unavailable.`}</div>
+            <div>{gt`Delivered. Waiting for verified Bot confirmation (requires Bridge 0.1.4+ for event authors).`}</div>
           ) : null}
           {status.failureCode ? <strong>{status.failureCode}</strong> : null}
           {status.partialSnapshot || status.git?.dirtyCount ? (

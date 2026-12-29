@@ -5118,7 +5118,7 @@
   "6b5a842b9a928655": "Anforderungen ergänzen",
   "f4432488b1298811": "Rückgabe-Thread öffnen",
   "1cd11ada997a2313": "In isoliertem Thread zurücknehmen",
-  "2e77a29f6ed897ed": "Zugestellt. Bridge 0.1.3 liefert keine Ereignisautoren. Eine automatische Bestätigung ist daher nicht möglich.",
+  "4d1ae7dfa3762214": "Zugestellt. Warte auf verifizierte Bot-Bestätigung (erfordert Bridge 0.1.4+ für Ereignisautoren).",
   "bb9e76490da86da8": "Eingabe entsperren",
   "f2c329d1d08a4ab4": "Unvollständiger Snapshot. Unversionierte Dateien und Änderungen in Submodulen fehlen.",
   "bba1c4c5b6fcad1b": "Eintragsaktivität",

@@ -4454,7 +4454,7 @@
   "6b5a842b9a928655": "Add requirements",
   "f4432488b1298811": "Open return thread",
   "1cd11ada997a2313": "Return in isolated thread",
-  "2e77a29f6ed897ed": "Delivered. Bridge 0.1.3 omits event authors, so automatic confirmation is unavailable.",
+  "4d1ae7dfa3762214": "Delivered. Waiting for verified Bot confirmation (requires Bridge 0.1.4+ for event authors).",
   "bb9e76490da86da8": "Unlock this composer",
   "f2c329d1d08a4ab4": "Partial snapshot. Untracked files and changes inside submodules are excluded.",
   "bba1c4c5b6fcad1b": "Item activity",

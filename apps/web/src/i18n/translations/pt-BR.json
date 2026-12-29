@@ -4912,7 +4912,7 @@
   "6b5a842b9a928655": "Adicionar requisitos",
   "f4432488b1298811": "Abrir conversa de retorno",
   "1cd11ada997a2313": "Retomar em conversa isolada",
-  "2e77a29f6ed897ed": "Entregue. O Bridge 0.1.3 omite os autores dos eventos, por isso não é possível verificar a confirmação automaticamente.",
+  "4d1ae7dfa3762214": "Entregue. Aguardando confirmação verificada do Bot (requer Bridge 0.1.4+ para autores de eventos).",
   "bb9e76490da86da8": "Desbloquear este editor",
   "f2c329d1d08a4ab4": "Instantâneo parcial. Arquivos não rastreados e alterações dentro de submódulos não foram incluídos.",
   "bba1c4c5b6fcad1b": "Atividade do item",
