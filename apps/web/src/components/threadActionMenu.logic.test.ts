@@ -82,6 +82,9 @@ describe("buildThreadActionMenuItems", () => {
     expect(items.find((item) => item.id === "archive")?.disabled).toBe(true);
     expect(items.find((item) => item.id === "turn-into-project")?.disabled).toBe(true);
     expect(items.find((item) => item.id === "continue-elsewhere")?.disabled).toBe(true);
+    const bindItem = items.find((item) => item.id === "bind-orcabot");
+    expect(bindItem).toBeDefined();
+    expect(bindItem?.disabled).not.toBe(true);
     const orcaItem = items.find((item) => item.id === "handoff-orcabot");
     expect(orcaItem).toBeDefined();
     expect(orcaItem?.disabled).not.toBe(true);

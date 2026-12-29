@@ -35,6 +35,7 @@ import { useProjects } from "../../state/entities";
 import { useProjectIconFallbacks } from "../../state/projects";
 import { threadEnvironment } from "../../state/threads";
 import { canShareWithGuestAtom } from "./guestShareAvailability";
+import { OrcaBotBindingChip } from "./OrcaBotBindingDialog";
 import { shortcutLabelForCommand } from "../../keybindings";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { useAtomValue } from "@effect/atom-react";
@@ -486,6 +487,9 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
+      {isServerThread && canOperateThread ? (
+        <OrcaBotBindingChip threadRef={activeThreadRef} />
+      ) : null}
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
     </div>
   );

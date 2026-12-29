@@ -70,6 +70,18 @@ const SKIPPED: ReadonlySet<ThreadActionMenuId> = new Set([
 
 const SEARCH_TERMS: Partial<Record<ThreadActionMenuId, ReadonlyArray<string>>> = {
   popout: ["popout", "pop out", "detach", "window", "new window", "main window"],
+  "bind-orcabot": [
+    "orca",
+    "orcabot",
+    "bot",
+    "bind",
+    "link",
+    "sync",
+    "关联",
+    "绑定",
+    "同步",
+    "哦鲸鲸",
+  ],
   "handoff-orcabot": ["orca", "orcabot", "bot", "handoff", "takeover", "移交", "哦鲸鲸"],
 };
 

@@ -289,6 +289,35 @@ const SubmitOutputTool = Tool.make("t3_submit_output", {
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const OrcaBotSyncTool = Tool.make("t3_orcabot_sync", {
+  description:
+    "Inspect, bind, disable, inherit, or send a lightweight non-takeover `t3-digest` summary to this thread's bound local OrcaBot (e.g. 哦鲸鲸, Mornye). Does not hand off control or settle the thread. Cross-machine bots are rejected.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: Schema.optional(ThreadId),
+    action: Schema.Literals(["status", "sync", "bind", "disable", "inherit"]),
+    kind: Schema.optional(Schema.Literals(["milestone", "settle", "patrol", "manual"])),
+    title: Schema.optional(Schema.String.check(Schema.isMaxLength(180))),
+    summary: Schema.optional(Schema.String.check(Schema.isMaxLength(4000))),
+    artifacts: Schema.optional(Schema.Array(Schema.String)),
+    linearIssues: Schema.optional(Schema.Array(Schema.String)),
+    bot: Schema.optional(Schema.String),
+    lane: Schema.optional(Schema.String),
+    setProjectDefault: Schema.optional(Schema.Boolean),
+  }),
+  success: Schema.Record(Schema.String, Schema.Unknown),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return" as const,
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    SecureRandom.SecureRandom,
+  ],
+})
+  .annotate(Tool.Title, "Sync or bind local OrcaBot")
+  .annotate(Tool.Strict, true)
+  .annotate(Tool.Destructive, false);
+
 export const ThreadToolkit = Toolkit.make(
   ScheduledTaskRunTool,
   ThreadSearchTool,
@@ -299,4 +328,5 @@ export const ThreadToolkit = Toolkit.make(
   PendingRequestTool,
   QueueTool,
   SubmitOutputTool,
+  OrcaBotSyncTool,
 );

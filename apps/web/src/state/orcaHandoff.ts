@@ -13,6 +13,119 @@ import { connectionAtomRuntime } from "../connection/runtime";
 export const orcaBotHandoffDialog = createThreadDialog("orca-handoff:dialog-thread");
 export const openOrcaBotHandoffDialog = orcaBotHandoffDialog.open;
 
+export const orcaBotBindingDialog = createThreadDialog("orca-binding:dialog-thread");
+export const openOrcaBotBindingDialog = orcaBotBindingDialog.open;
+
+export function makeOrcaBotBindingKey(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly bot?: string;
+}): string {
+  return `${input.environmentId}\0${input.threadId}\0${input.bot ?? ""}`;
+}
+
+export const orcaBotBindingAtom = Atom.family((key: string) =>
+  connectionAtomRuntime
+    .atom(
+      Effect.fn("orcaHandoff.bindingGet")(function* () {
+        const [environmentId = "", threadId = "", bot = ""] = key.split("\0");
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        return yield* registry.run(
+          environmentId as EnvironmentId,
+          executeConnectedEnvironmentHttpRequest({
+            group: "orcaHandoff",
+            method: "POST",
+            url: (urls) => urls.bindingGet(),
+            timeoutMs: 30_000,
+            request: ({ client, headers }) =>
+              client.bindingGet({
+                headers,
+                payload: {
+                  threadId: threadId as ThreadId,
+                  ...(bot ? { bot } : {}),
+                },
+              }),
+          }),
+        );
+      }),
+    )
+    .pipe(Atom.withLabel(`orca-binding:get:${key}`)),
+);
+
+export const orcaBotBindingSetCommand = createRuntimeCommand(connectionAtomRuntime, {
+  label: "orcaHandoff.bindingSet",
+  execute: Effect.fn("orcaHandoff.bindingSet")(function* (input: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly mode?: "bound" | "disabled" | "inherit";
+    readonly bot?: string;
+    readonly lane?: string | null;
+    readonly setProjectDefault?: boolean;
+    readonly clearProjectDefault?: boolean;
+  }) {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    return yield* registry.run(
+      input.environmentId,
+      executeConnectedEnvironmentHttpRequest({
+        group: "orcaHandoff",
+        method: "POST",
+        url: (urls) => urls.bindingSet(),
+        timeoutMs: 45_000,
+        request: ({ client, headers }) =>
+          client.bindingSet({
+            headers,
+            payload: {
+              threadId: input.threadId,
+              ...(input.mode !== undefined ? { mode: input.mode } : {}),
+              ...(input.bot !== undefined ? { bot: input.bot } : {}),
+              ...(input.lane !== undefined ? { lane: input.lane } : {}),
+              ...(input.setProjectDefault !== undefined
+                ? { setProjectDefault: input.setProjectDefault }
+                : {}),
+              ...(input.clearProjectDefault !== undefined
+                ? { clearProjectDefault: input.clearProjectDefault }
+                : {}),
+            },
+          }),
+      }),
+    );
+  }),
+});
+
+export const orcaBotDigestCommand = createRuntimeCommand(connectionAtomRuntime, {
+  label: "orcaHandoff.digest",
+  execute: Effect.fn("orcaHandoff.digest")(function* (input: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly kind?: "milestone" | "settle" | "patrol" | "manual";
+    readonly summary?: string;
+    readonly bot?: string;
+    readonly lane?: string;
+  }) {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    return yield* registry.run(
+      input.environmentId,
+      executeConnectedEnvironmentHttpRequest({
+        group: "orcaHandoff",
+        method: "POST",
+        url: (urls) => urls.digest(),
+        timeoutMs: 95_000,
+        request: ({ client, headers }) =>
+          client.digest({
+            headers,
+            payload: {
+              threadId: input.threadId,
+              ...(input.kind ? { kind: input.kind } : {}),
+              ...(input.summary ? { summary: input.summary } : {}),
+              ...(input.bot ? { bot: input.bot } : {}),
+              ...(input.lane ? { lane: input.lane } : {}),
+            },
+          }),
+      }),
+    );
+  }),
+});
+
 export function makeOrcaHandoffOptionsKey(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;

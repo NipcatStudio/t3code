@@ -31,6 +31,7 @@ export type ThreadActionMenuId =
   | "share-guest"
   | "move-workspace"
   | "continue-elsewhere"
+  | "bind-orcabot"
   | "handoff-orcabot"
   | "copy"
   | "copy-path"
@@ -466,6 +467,10 @@ export function buildSidebarThreadMenuItems(
     ...(state.canHandoffToOrcaBot
       ? [
           {
+            id: "bind-orcabot" as const,
+            label: resolve(msg("Link OrcaBot…")),
+          },
+          {
             id: "handoff-orcabot" as const,
             label: resolve(msg("Hand off to OrcaBot…")),
           },
@@ -664,6 +669,11 @@ export function buildThreadActionMenuItems(
       : []),
     ...(state.canHandoffToOrcaBot
       ? [
+          {
+            id: "bind-orcabot" as const,
+            label: resolve(msg("Link OrcaBot…")),
+            icon: "bot",
+          },
           {
             id: "handoff-orcabot" as const,
             label: resolve(msg("Hand off to OrcaBot…")),

@@ -13,11 +13,15 @@ import type {
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
+
+import { callOrcaHandoffBridgeOptional } from "../../../orcaHandoff/OrcaBotBinding.ts";
+import { ProjectService } from "../../../project/ProjectService.ts";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -540,6 +544,90 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }
       const result = yield* threads.dispatch(command).pipe(Effect.mapError(dispatchFailure));
       return { sequence: result.sequence };
+    }),
+  ),
+  t3_orcabot_sync: writesThread((input) =>
+    Effect.gen(function* () {
+      const mapBridgeErr = (message: string) =>
+        new OrchestratorMcpFailure({ code: "orchestration_error", message });
+
+      if (input.action === "sync") {
+        const { projection } = yield* readThread(input.threadId, ["messages"], {
+          messageRoles: ["user", "assistant"],
+        });
+        const thread = projection.thread;
+        const projectsOpt = yield* Effect.serviceOption(ProjectService);
+        const project = Option.isSome(projectsOpt)
+          ? Option.getOrUndefined(
+              yield* projectsOpt.value
+                .getById(thread.projectId)
+                .pipe(Effect.orElseSucceed(() => Option.none())),
+            )
+          : undefined;
+        const workspaceRoot = thread.worktreePath ?? project?.workspaceRoot ?? "";
+        const messages = projection.messages
+          .filter((m) => m.role === "user" || m.role === "assistant")
+          .slice(-12)
+          .map((m) => ({ id: m.id, role: m.role, text: m.text, runId: m.runId }));
+        return yield* callOrcaHandoffBridgeOptional("submit-digest", {
+          thread: {
+            threadId: thread.id,
+            projectId: thread.projectId,
+            title: thread.title,
+            worktreePath: thread.worktreePath,
+            itemCount: projection.messages.length,
+            updatedAt: DateTime.formatIso(thread.updatedAt),
+          },
+          workspacePath: workspaceRoot,
+          git: {
+            worktreePath: workspaceRoot,
+            branch: thread.branch ?? null,
+          },
+          messages,
+          execute: true,
+          digestOptions: {
+            kind: input.kind ?? "milestone",
+            ...(input.title ? { title: input.title } : {}),
+            ...(input.summary ? { summary: input.summary } : {}),
+            ...(input.artifacts ? { artifacts: input.artifacts } : {}),
+            ...(input.linearIssues ? { linearIssues: input.linearIssues } : {}),
+            ...(input.bot ? { bot: input.bot } : {}),
+            ...(input.lane ? { lane: input.lane } : {}),
+          },
+        }).pipe(Effect.mapError(mapBridgeErr));
+      }
+
+      const { projection } = yield* readThread(input.threadId);
+      const thread = projection.thread;
+      const projectsOpt = yield* Effect.serviceOption(ProjectService);
+      const project = Option.isSome(projectsOpt)
+        ? Option.getOrUndefined(
+            yield* projectsOpt.value
+              .getById(thread.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none())),
+          )
+        : undefined;
+      const workspaceRoot = thread.worktreePath ?? project?.workspaceRoot ?? "";
+
+      if (input.action === "status") {
+        return yield* callOrcaHandoffBridgeOptional("binding-get", {
+          threadId: thread.id,
+          projectId: thread.projectId,
+          workspaceRoot,
+          ...(input.bot ? { bot: input.bot } : {}),
+        }).pipe(Effect.mapError(mapBridgeErr));
+      }
+      const mode =
+        input.action === "bind" ? "bound" : input.action === "disable" ? "disabled" : "inherit";
+      return yield* callOrcaHandoffBridgeOptional("binding-set", {
+        threadId: thread.id,
+        projectId: thread.projectId,
+        workspaceRoot,
+        mode,
+        ...(input.bot ? { bot: input.bot } : {}),
+        ...(input.lane ? { lane: input.lane } : {}),
+        ...(input.setProjectDefault ? { setProjectDefault: true } : {}),
+      }).pipe(Effect.mapError(mapBridgeErr));
     }),
   ),
   t3_thread_group: writesThread((input) =>

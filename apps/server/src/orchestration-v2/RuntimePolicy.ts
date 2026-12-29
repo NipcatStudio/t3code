@@ -1,7 +1,7 @@
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import { isDelegatedAppThread, OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { isRuntimeModeAbove, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
@@ -12,6 +12,7 @@ import * as Schema from "effect/Schema";
 
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { resolveLocalOrcaBotBinding } from "../orcaHandoff/OrcaBotBinding.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
@@ -211,12 +212,27 @@ export const layerFromProjectStore: Layer.Layer<
             instanceSetsToken ? Effect.succeed({}) : agentEnvironment.forCheckout(cwd),
           ),
         );
-        const [workspace, environment] = yield* Effect.all([readWorkspace, readEnvironment], {
-          concurrency: 2,
-        });
+        const [workspace, environment, orcaBinding] = yield* Effect.all(
+          [
+            readWorkspace,
+            readEnvironment,
+            isDelegatedAppThread(input.thread)
+              ? Effect.undefined
+              : resolveLocalOrcaBotBinding({
+                  threadId: input.thread.id,
+                  projectId: input.thread.projectId,
+                  workspaceRoot: cwd,
+                }).pipe(
+                  Effect.map((resolved) => resolved.binding),
+                  Effect.orElseSucceed(() => undefined),
+                ),
+          ],
+          { concurrency: 3 },
+        );
         return ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           ...policy,
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
+          ...(orcaBinding === undefined ? {} : { orcabotBinding: orcaBinding }),
           ...(Object.keys(environment).length === 0 ? {} : { environment }),
         });
       }),

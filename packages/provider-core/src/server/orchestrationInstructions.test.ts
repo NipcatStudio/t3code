@@ -165,6 +165,13 @@ describe("T3 device instructions", () => {
           folders: [{ name: "a", path: "/repo/a", isGitRepository: true }],
           extraRoots: [],
         },
+        orcabotBinding: {
+          botId: "local-whale",
+          botName: "哦鲸鲸",
+          laneSlug: "nipcat-architecture",
+          laneName: "ADR",
+          source: "project",
+        },
       },
     });
     assert.equal(stripT3PromptInstructions(`Continue.${fullRuntimeBlock}`), "Continue.");

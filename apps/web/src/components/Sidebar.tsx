@@ -187,7 +187,7 @@ import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
 import { canMoveThreadWorkspace, openThreadWorkspaceDialog } from "../state/threadWorkspace";
-import { openOrcaBotHandoffDialog } from "../state/orcaHandoff";
+import { openOrcaBotBindingDialog, openOrcaBotHandoffDialog } from "../state/orcaHandoff";
 import { openThreadHandoffDialog, readCanMoveThreads } from "../state/threadHandoff";
 import {
   buildThreadRouteParams,
@@ -3557,6 +3557,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "continue-elsewhere":
             openThreadHandoffDialog(threadRef);
+            return;
+          case "bind-orcabot":
+            openOrcaBotBindingDialog(threadRef);
             return;
           case "handoff-orcabot":
             openOrcaBotHandoffDialog(threadRef);

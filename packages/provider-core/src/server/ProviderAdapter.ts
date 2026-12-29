@@ -70,6 +70,16 @@ export const ProviderAdapterRuntimeWorkspace = Schema.Struct({
 });
 export type ProviderAdapterRuntimeWorkspace = typeof ProviderAdapterRuntimeWorkspace.Type;
 
+/** Local OrcaBot bound to a top-level thread for lightweight non-takeover `t3-digest` sync. */
+export const ProviderAdapterRuntimeOrcaBotBinding = Schema.Struct({
+  botId: Schema.String,
+  botName: Schema.String,
+  laneSlug: Schema.NullOr(Schema.String),
+  laneName: Schema.NullOr(Schema.String),
+  source: Schema.Literals(["thread", "project"]),
+});
+export type ProviderAdapterRuntimeOrcaBotBinding = typeof ProviderAdapterRuntimeOrcaBotBinding.Type;
+
 export const ProviderAdapterRuntimePolicy = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -82,6 +92,8 @@ export const ProviderAdapterRuntimePolicy = Schema.Struct({
    */
   maxRuntimeMode: Schema.optional(RuntimeMode),
   workspace: Schema.optional(ProviderAdapterRuntimeWorkspace),
+  /** Kept outside `environment` so toggling a binding never restarts the live provider process. */
+  orcabotBinding: Schema.optional(ProviderAdapterRuntimeOrcaBotBinding),
   /**
    * Variables the workspace adds to the agent's processes, such as `GH_TOKEN` for the GitHub
    * login Settings chose for its repository. Secret until the adapter hands them to a process.

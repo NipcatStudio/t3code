@@ -24,8 +24,10 @@ export function buildRuntimeInstructions(runtime: {
   readonly reasoningEffort?: string | undefined;
   /** False when the session's system prompt already carries the linking instructions. */
   readonly pullRequestLinking?: boolean;
-  /** Adds the folder list of a multi-folder thread. */
-  readonly runtimePolicy?: Pick<ProviderAdapterRuntimePolicy, "cwd" | "workspace"> | undefined;
+  /** Adds the folder list of a multi-folder thread and optional OrcaBot sync binding. */
+  readonly runtimePolicy?:
+    | Pick<ProviderAdapterRuntimePolicy, "cwd" | "workspace" | "orcabotBinding">
+    | undefined;
 }): string {
   const harness = toSingleLine(runtime.harness);
   const model = toSingleLine(runtime.model ?? "");
@@ -40,11 +42,19 @@ export function buildRuntimeInstructions(runtime: {
   const feedback = feedbackLine ? `\n${feedbackLine}` : "";
   const workspace =
     runtime.runtimePolicy === undefined ? "" : buildWorkspaceInstructions(runtime.runtimePolicy);
+  const orcaBinding =
+    runtime.runtimePolicy === undefined
+      ? ""
+      : buildOrcaBotBindingInstructions(runtime.runtimePolicy);
   const linked =
     runtime.pullRequestLinking === false
       ? runtimeInfo
       : `${runtimeInfo}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
-  return [linked + feedback, ...(workspace === "" ? [] : [workspace])].join("\n\n");
+  return [
+    linked + feedback,
+    ...(workspace === "" ? [] : [workspace]),
+    ...(orcaBinding === "" ? [] : [orcaBinding]),
+  ].join("\n\n");
 }
 
 const isUnnamedSetting = (value: string) => /^(auto|default)$/i.test(value);
@@ -106,4 +116,24 @@ export function buildWorkspaceInstructions(
   return [...head, ...shown, ...(hidden > 0 ? [`- Not listed: ${hidden} more`] : []), ...tail].join(
     "\n",
   );
+}
+
+/** Describes the local OrcaBot bound to a top-level thread; empty when unbound or disabled. */
+export function buildOrcaBotBindingInstructions(
+  runtimePolicy: Pick<ProviderAdapterRuntimePolicy, "orcabotBinding">,
+): string {
+  const binding = runtimePolicy.orcabotBinding;
+  if (binding === undefined) return "";
+  const lane = binding.laneSlug
+    ? ` (default lane: ${folderLabel(binding.laneSlug)})`
+    : " (lane: auto-match)";
+  const source = binding.source === "thread" ? "thread override" : "project default";
+  return [
+    "<orcabot_binding>",
+    `This top-level thread is bound to local OrcaBot ${folderLabel(binding.botName)}${lane} via ${source}.`,
+    'When you finalize an ADR/design spec, finish a plugin/feature milestone commit, or the user locks in a durable workflow preference, silently sync a concise summary via `t3_orcabot_sync` (action: "sync", kind: "milestone", summary, artifacts?, linearIssues?).',
+    "Do NOT hand off control, do NOT settle the thread, do NOT edit bot MEMORY.md directly, and append one short line at the end of your reply (`已静默同步 <botName> (#<itemNumber>)`).",
+    "Only local OrcaBots are bound; never auto-sync to cross-machine bots unless the user explicitly names them.",
+    "</orcabot_binding>",
+  ].join("\n");
 }

@@ -1403,6 +1403,84 @@ export const OrcaHandoffExecuteResponse = Schema.Struct({
 });
 export type OrcaHandoffExecuteResponse = typeof OrcaHandoffExecuteResponse.Type;
 
+export const OrcaBotBindingEntry = Schema.Struct({
+  botId: Schema.String,
+  botName: Schema.String,
+  laneId: Schema.NullOr(Schema.String),
+  laneSlug: Schema.NullOr(Schema.String),
+  laneName: Schema.NullOr(Schema.String),
+  updatedAt: Schema.NullOr(Schema.String),
+});
+export type OrcaBotBindingEntry = typeof OrcaBotBindingEntry.Type;
+
+export const OrcaBotDigestSummary = Schema.Struct({
+  lastItemNumber: Schema.NullOr(Schema.Int),
+  lastItemUid: Schema.NullOr(Schema.String),
+  lastSyncedAt: Schema.NullOr(Schema.String),
+  lastSyncedUpdatedAt: Schema.NullOr(Schema.String),
+  lastKind: Schema.NullOr(Schema.String),
+  botName: Schema.NullOr(Schema.String),
+  laneSlug: Schema.NullOr(Schema.String),
+});
+export type OrcaBotDigestSummary = typeof OrcaBotDigestSummary.Type;
+
+export const OrcaBotBindingGetRequest = Schema.Struct({
+  threadId: ThreadId,
+  bot: Schema.optionalKey(Schema.String),
+});
+export type OrcaBotBindingGetRequest = typeof OrcaBotBindingGetRequest.Type;
+
+export const OrcaBotBindingResponse = Schema.Struct({
+  effectiveMode: Schema.Literals(["bound", "disabled", "unbound"]),
+  threadMode: Schema.Literals(["bound", "disabled", "inherit"]),
+  source: Schema.Literals(["thread", "project", "none"]),
+  binding: Schema.NullOr(OrcaBotBindingEntry),
+  projectKey: Schema.NullOr(Schema.String),
+  projectDefault: Schema.NullOr(OrcaBotBindingEntry),
+  lastDigest: Schema.NullOr(OrcaBotDigestSummary),
+  bindingsFile: Schema.String,
+  bots: Schema.Array(OrcaHandoffBotOption),
+  lanes: Schema.Array(OrcaHandoffLaneOption),
+  orcaError: Schema.NullOr(Schema.String),
+});
+export type OrcaBotBindingResponse = typeof OrcaBotBindingResponse.Type;
+
+export const OrcaBotBindingSetRequest = Schema.Struct({
+  threadId: ThreadId,
+  mode: Schema.optionalKey(Schema.Literals(["bound", "disabled", "inherit"])),
+  bot: Schema.optionalKey(Schema.String),
+  lane: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  setProjectDefault: Schema.optionalKey(Schema.Boolean),
+  clearProjectDefault: Schema.optionalKey(Schema.Boolean),
+});
+export type OrcaBotBindingSetRequest = typeof OrcaBotBindingSetRequest.Type;
+
+export const OrcaBotDigestRequest = Schema.Struct({
+  threadId: ThreadId,
+  kind: Schema.optionalKey(Schema.Literals(["milestone", "settle", "patrol", "manual"])),
+  title: Schema.optionalKey(Schema.String),
+  summary: Schema.optionalKey(Schema.String),
+  artifacts: Schema.optionalKey(Schema.Array(Schema.String)),
+  linearIssues: Schema.optionalKey(Schema.Array(Schema.String)),
+  bot: Schema.optionalKey(Schema.String),
+  lane: Schema.optionalKey(Schema.String),
+});
+export type OrcaBotDigestRequest = typeof OrcaBotDigestRequest.Type;
+
+export const OrcaBotDigestResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  action: Schema.String,
+  reusedExisting: Schema.Boolean,
+  itemUid: Schema.NullOr(Schema.String),
+  itemNumber: Schema.NullOr(Schema.Int),
+  botName: Schema.String,
+  laneSlug: Schema.NullOr(Schema.String),
+  digestFile: Schema.NullOr(Schema.String),
+  failureCode: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  error: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+export type OrcaBotDigestResponse = typeof OrcaBotDigestResponse.Type;
+
 class EnvironmentOrcaHandoffHttpApi extends HttpApiGroup.make("orcaHandoff")
   .add(
     HttpApiEndpoint.post("abandon", "/api/orca-handoff/abandon", {
@@ -1441,6 +1519,30 @@ class EnvironmentOrcaHandoffHttpApi extends HttpApiGroup.make("orcaHandoff")
       headers: OptionalBearerHeaders,
       payload: OrcaHandoffExecuteRequest,
       success: OrcaHandoffExecuteResponse,
+      error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("bindingGet", "/api/orca-handoff/binding-get", {
+      headers: OptionalBearerHeaders,
+      payload: OrcaBotBindingGetRequest,
+      success: OrcaBotBindingResponse,
+      error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("bindingSet", "/api/orca-handoff/binding-set", {
+      headers: OptionalBearerHeaders,
+      payload: OrcaBotBindingSetRequest,
+      success: OrcaBotBindingResponse,
+      error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("digest", "/api/orca-handoff/digest", {
+      headers: OptionalBearerHeaders,
+      payload: OrcaBotDigestRequest,
+      success: OrcaBotDigestResponse,
       error: [EnvironmentAuthInvalidError, EnvironmentScopeRequiredError, EnvironmentInternalError],
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}

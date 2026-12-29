@@ -10,6 +10,11 @@ import { CommandId } from "@t3tools/contracts/baseSchemas";
 import {
   EnvironmentHttpApi,
   EnvironmentInternalError,
+  OrcaBotBindingGetRequest,
+  OrcaBotBindingResponse,
+  OrcaBotBindingSetRequest,
+  OrcaBotDigestRequest,
+  OrcaBotDigestResponse,
   OrcaHandoffBotOption,
   OrcaHandoffLaneOption,
   type OrcaHandoffExecuteRequest,
@@ -20,6 +25,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -33,10 +39,13 @@ import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import { ProjectService } from "../project/ProjectService.ts";
+import * as Option from "effect/Option";
 import {
   handoffError,
   encodeJson,
   digest,
+  resolveWorkspace,
   makeSnapshotReader,
   type SnapshotFacts,
   type TargetRef,
@@ -249,7 +258,14 @@ export const makeBridge = Effect.gen(function* () {
     )).trim() || path.join(NodeOS.homedir(), ".orca", "tools", "t3-handoff", "t3_handoff.py");
   const call = Effect.fn("OrcaHandoff.bridge")(
     function* (
-      command: "bridge-options" | "submit-snapshot" | "inspect-item" | "request-return",
+      command:
+        | "bridge-options"
+        | "submit-snapshot"
+        | "inspect-item"
+        | "request-return"
+        | "binding-get"
+        | "binding-set"
+        | "submit-digest",
       input: unknown,
     ) {
       if (!(yield* fs.exists(script)))
@@ -277,7 +293,11 @@ export const makeBridge = Effect.gen(function* () {
     },
     Effect.scoped,
     (effect, command) =>
-      effect.pipe(Effect.timeout(command === "bridge-options" ? "25 seconds" : "80 seconds")),
+      effect.pipe(
+        Effect.timeout(
+          command === "bridge-options" || command === "binding-get" ? "25 seconds" : "80 seconds",
+        ),
+      ),
   );
   const routes = Effect.fn("OrcaHandoff.routes")(function* (
     facts: SnapshotFacts,
@@ -298,6 +318,9 @@ export const makeBridge = Effect.gen(function* () {
   return { routes, call, submit: (payload: unknown) => call("submit-snapshot", payload) };
 });
 
+const decodeBindingResponse = Schema.decodeUnknownEffect(OrcaBotBindingResponse);
+const decodeDigestResponse = Schema.decodeUnknownEffect(OrcaBotDigestResponse);
+
 export const makeService = Effect.gen(function* () {
   const config = yield* ServerConfig;
   const store = yield* makeStore(config.stateDir);
@@ -305,6 +328,7 @@ export const makeService = Effect.gen(function* () {
   const bridge = yield* makeBridge;
   const orchestrator = yield* OrchestratorV2;
   const projections = yield* ProjectionStoreV2;
+  const projects = yield* ProjectService;
   const observation = makeObservation(store, bridge.call);
   const returnOne = makeReturn(store, observation, yield* makeIsolation);
   const deliver = makeDelivery(store, bridge.submit);
@@ -531,6 +555,103 @@ export const makeService = Effect.gen(function* () {
       return yield* store.exclusive(input.threadId, action(input));
     });
   }
+  const threadContext = Effect.fn("OrcaHandoff.threadContext")(function* (
+    threadId: OrcaHandoffExecuteRequest["threadId"],
+    withMessages: boolean,
+  ) {
+    const records = yield* projections.getThreadRecords(
+      threadId,
+      withMessages ? ["messages", "runs"] : [],
+      withMessages ? { messageRoles: ["user", "assistant"] } : undefined,
+    );
+    const { thread } = records;
+    const project = Option.getOrUndefined(yield* projects.getById(thread.projectId));
+    const workspaceRoot = resolveWorkspace(thread.worktreePath, project?.workspaceRoot);
+    const shell = yield* projections.getThreadShell(threadId);
+    const messages = withMessages
+      ? records.messages
+          .filter((m) => m.role === "user" || m.role === "assistant")
+          .slice(-12)
+          .map((m) => ({ id: m.id, role: m.role, text: m.text, runId: m.runId }))
+      : [];
+    return { thread, workspaceRoot, shell, messages };
+  });
+
+  const bindingGet = Effect.fn("OrcaHandoff.bindingGet")(function* (
+    input: OrcaBotBindingGetRequest,
+  ) {
+    const { thread, workspaceRoot } = yield* threadContext(input.threadId, false);
+    const raw = yield* bridge.call("binding-get", {
+      threadId: input.threadId,
+      projectId: thread.projectId,
+      workspaceRoot,
+      ...(input.bot ? { bot: input.bot } : {}),
+    });
+    if (raw.ok !== true) {
+      return yield* handoffError(
+        typeof raw.error === "string" ? raw.error : "Could not read OrcaBot binding.",
+      );
+    }
+    return yield* decodeBindingResponse(raw);
+  });
+
+  const bindingSet = Effect.fn("OrcaHandoff.bindingSet")(function* (
+    input: OrcaBotBindingSetRequest,
+  ) {
+    const { thread, workspaceRoot } = yield* threadContext(input.threadId, false);
+    const raw = yield* bridge.call("binding-set", {
+      threadId: input.threadId,
+      projectId: thread.projectId,
+      workspaceRoot,
+      ...(input.mode !== undefined ? { mode: input.mode } : {}),
+      ...(input.bot !== undefined ? { bot: input.bot } : {}),
+      ...(input.lane !== undefined ? { lane: input.lane } : {}),
+      ...(input.setProjectDefault !== undefined
+        ? { setProjectDefault: input.setProjectDefault }
+        : {}),
+      ...(input.clearProjectDefault !== undefined
+        ? { clearProjectDefault: input.clearProjectDefault }
+        : {}),
+    });
+    if (raw.ok !== true) {
+      return yield* handoffError(
+        typeof raw.error === "string" ? raw.error : "Could not update OrcaBot binding.",
+      );
+    }
+    return yield* bindingGet({ threadId: input.threadId });
+  });
+
+  const digestOne = Effect.fn("OrcaHandoff.digest")(function* (input: OrcaBotDigestRequest) {
+    const { thread, workspaceRoot, shell, messages } = yield* threadContext(input.threadId, true);
+    const raw = yield* bridge.call("submit-digest", {
+      thread: {
+        threadId: thread.id,
+        projectId: thread.projectId,
+        title: thread.title,
+        worktreePath: thread.worktreePath,
+        itemCount: shell?.itemCount ?? messages.length,
+        updatedAt: DateTime.formatIso(thread.updatedAt),
+      },
+      workspacePath: workspaceRoot ?? "",
+      git: {
+        worktreePath: workspaceRoot ?? "",
+        branch: thread.branch ?? null,
+      },
+      messages,
+      execute: true,
+      digestOptions: {
+        kind: input.kind ?? "milestone",
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.summary ? { summary: input.summary } : {}),
+        ...(input.artifacts ? { artifacts: input.artifacts } : {}),
+        ...(input.linearIssues ? { linearIssues: input.linearIssues } : {}),
+        ...(input.bot ? { bot: input.bot } : {}),
+        ...(input.lane ? { lane: input.lane } : {}),
+      },
+    });
+    return yield* decodeDigestResponse(raw);
+  });
+
   const refresh = exclusive(
     (input: {
       threadId: OrcaHandoffExecuteRequest["threadId"];
@@ -550,6 +671,9 @@ export const makeService = Effect.gen(function* () {
         return statusView(yield* store.abandon(input.threadId, input.revision), true);
       }),
     ),
+    bindingGet,
+    bindingSet,
+    digest: exclusive(digestOne),
     refresh,
     status: observation.status,
   };
@@ -621,6 +745,38 @@ export const layer = HttpApiBuilder.group(
           yield* requireEnvironmentScope(AuthFilesystemReadScope);
           return yield* service
             .execute(args.payload)
+            .pipe(traceLocalHandlerWork, Effect.mapError(internal));
+        }),
+      )
+      .handle(
+        "bindingGet",
+        Effect.fn("environment.orcaHandoff.bindingGet")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          return yield* service
+            .bindingGet(args.payload)
+            .pipe(traceLocalHandlerWork, Effect.mapError(internal));
+        }),
+      )
+      .handle(
+        "bindingSet",
+        Effect.fn("environment.orcaHandoff.bindingSet")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          return yield* service
+            .bindingSet(args.payload)
+            .pipe(traceLocalHandlerWork, Effect.mapError(internal));
+        }),
+      )
+      .handle(
+        "digest",
+        Effect.fn("environment.orcaHandoff.digest")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          return yield* service
+            .digest(args.payload)
             .pipe(traceLocalHandlerWork, Effect.mapError(internal));
         }),
       );
