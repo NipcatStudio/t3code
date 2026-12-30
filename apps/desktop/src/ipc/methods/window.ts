@@ -24,6 +24,8 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
+import { DesktopSshEnvironment } from "../../ssh/DesktopSshEnvironment.ts";
+import { preferGatewayAlias } from "../../ssh/jetBrainsGateway.ts";
 import * as DesktopState from "../../app/DesktopState.ts";
 
 import * as DesktopBackendConfiguration from "../../backend/DesktopBackendConfiguration.ts";
@@ -452,7 +454,8 @@ export const openExternal = DesktopIpc.makeIpcMethod({
   result: Schema.Boolean,
   handler: Effect.fn("desktop.ipc.window.openExternal")(function* (url) {
     const shell = yield* ElectronShell.ElectronShell;
-    return yield* shell.openExternal(url);
+    const ssh = yield* DesktopSshEnvironment;
+    return yield* shell.openExternal(yield* preferGatewayAlias(url, ssh));
   }),
 });
 
