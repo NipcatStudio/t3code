@@ -1,4 +1,5 @@
-import type { RouteRequest } from "./nipcat-mac-runner-route.mjs";
+type RouteRequest = (url: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
 
 export interface MacAssetNames {
   dmg: string;
@@ -144,51 +145,3 @@ export function publish(options: {
   digestRetries?: number | undefined;
   digestRetryMs?: number | undefined;
 }): Promise<boolean>;
-
-export function cancelPeer(options: {
-  tag: string;
-  builderRepo?: string | undefined;
-  isPublic: boolean;
-  token?: string | undefined;
-  request?: RouteRequest | undefined;
-}): Promise<void>;
-
-export function lostQueue(job: {
-  conclusion?: string | null;
-  runner_name?: string | null;
-  steps?: ReadonlyArray<unknown>;
-  created_at: string;
-  completed_at: string;
-}): boolean;
-
-export function watchPrivate(options: {
-  tag: string;
-  token?: string | undefined;
-  builderRepo: string | undefined;
-  builderToken: string | undefined;
-  commitSha: string;
-  requestId?: string | undefined;
-  sourceRunId?: string | undefined;
-  request?: RouteRequest | undefined;
-  pause?: ((ms: number) => Promise<void>) | undefined;
-  now?: (() => number) | undefined;
-  pollMs?: number | undefined;
-  appearGraceMs?: number | undefined;
-  maxWaitMs?: number | undefined;
-}): Promise<{ fallbackCloud: boolean; reason: string; redispatched: boolean }>;
-
-export function reconcile(options: {
-  tag: string;
-  attempt: number;
-  skip: boolean;
-  route: string;
-  result: string;
-  runId: string;
-  runAttempt: string;
-  requestId?: string | undefined;
-  token?: string | undefined;
-  builderRepo?: string | undefined;
-  builderToken?: string | undefined;
-  request?: RouteRequest | undefined;
-  pause?: ((ms: number) => Promise<void>) | undefined;
-}): Promise<string | undefined>;

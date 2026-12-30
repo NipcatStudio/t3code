@@ -3,11 +3,6 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
-import {
-  dispatchPrivateBuild,
-  isValidBuilderRepo,
-  probeBuilderRunners,
-} from "./nipcat-mac-runner-route.mjs";
 
 const { createHash } = NodeCrypto;
 const {
@@ -24,9 +19,6 @@ const { setTimeout: sleep } = NodeTimersPromises;
 const { pathToFileURL } = NodeURL;
 
 const PUBLIC_REPO = "NipcatStudio/t3code";
-const BACKFILL_WORKFLOW = "nipcat-macos-backfill.yml";
-const PRIVATE_WORKFLOW = "build-t3code-macos.yml";
-const ACTIVE_STATUSES = ["queued", "waiting", "pending", "requested", "in_progress"];
 const RETRYABLE_HTTP = new Set([429, 500, 502, 503, 504]);
 const DOWNLOADS_START = "<!-- nipcat-downloads:start -->";
 const DOWNLOADS_END = "<!-- nipcat-downloads:end -->";
@@ -36,7 +28,6 @@ const LATEST_MAC_NAME = "latest-mac.yml";
 const MAC_SET_HASH_KEY = "nipcatMacSetSha256";
 const MAC_SET_HASH_LINE = /^nipcatMacSetSha256:\s*'?([a-f0-9]{64})'?\s*$/im;
 
-const notice = (message) => console.log(`::notice::${message}`);
 
 export function macAssetNames(tag) {
   if (!/^v\d+\.\d+\.\d+-nipcat\.\d+$/.test(tag ?? "")) {
@@ -1177,285 +1168,10 @@ export async function publish({
   );
 }
 
-function matchesRun(run, tag, isPublic, requestId) {
-  const title = run.display_title || run.name || "";
-  const exact = isPublic ? `Nipcat macOS Backfill ${tag}` : `Private T3 Code macOS Build ${tag}`;
-  if (requestId) {
-    return title === `${exact} #${requestId}`;
-  }
-  return title === exact || title.startsWith(`${exact} #`);
-}
-
-async function listWorkflowRuns(client, tag, isPublic, status, requestId) {
-  const file = isPublic ? BACKFILL_WORKFLOW : PRIVATE_WORKFLOW;
-  const result = [];
-  for (let page = 1; ; page++) {
-    const params = new URLSearchParams({ per_page: "100", page: String(page) });
-    if (status) {
-      params.set("status", status);
-    }
-    const { workflow_runs: list = [] } = await client(`actions/workflows/${file}/runs?${params}`);
-    result.push(...list.filter((run) => matchesRun(run, tag, isPublic, requestId)));
-    if (list.length < 100 || (!status && result.length)) {
-      return result;
-    }
-  }
-}
-
-export async function cancelPeer({ tag, builderRepo, isPublic, token, request }) {
-  if (!token || (!isPublic && !isValidBuilderRepo(builderRepo))) {
-    notice("Peer cancellation is disabled. Configure a repository-scoped Actions write token.");
-    return;
-  }
-  const client = makeApi(isPublic ? PUBLIC_REPO : builderRepo, token, request);
-  try {
-    const ids = new Set();
-    for (const status of ACTIVE_STATUSES) {
-      for (const run of await listWorkflowRuns(client, tag, isPublic, status)) {
-        if (ACTIVE_STATUSES.includes(run.status)) {
-          ids.add(run.id);
-        }
-      }
-    }
-    for (const id of ids) {
-      try {
-        await client(`actions/runs/${id}/cancel`, "POST");
-      } catch (error) {
-        notice(
-          `Could not cancel peer run ${id} (HTTP ${error.status ?? "unavailable"}). Check Actions write access.`,
-        );
-      }
-    }
-  } catch (error) {
-    notice(`Cannot list peer runs (HTTP ${error.status ?? "unavailable"}). Check Actions access.`);
-  }
-}
-
-export function lostQueue(job) {
-  return (
-    job?.conclusion === "cancelled" &&
-    !job.runner_name &&
-    !job.steps?.length &&
-    Date.parse(job.completed_at) - Date.parse(job.created_at) >= 15 * 60_000 - 5_000
-  );
-}
-
-async function privateRunState({ builderRepo, builderToken, request, tag, requestId, pause }) {
-  if (!isValidBuilderRepo(builderRepo) || !builderToken) {
-    return "unknown";
-  }
-  const client = makeApi(builderRepo, builderToken, request, { pause });
-  let fallback = "unknown";
-  try {
-    const found = await listWorkflowRuns(client, tag, false, undefined, requestId);
-    const latest = found[0];
-    if (!latest) {
-      return "missing";
-    }
-    if (latest.status === "completed") {
-      return latest.conclusion || "failure";
-    }
-    if (latest.status === "in_progress") {
-      fallback = "in_progress";
-      const { jobs = [] } = await client(`actions/runs/${latest.id}/jobs`);
-      if (jobs.some((job) => job.name === "build" && job.status === "queued")) {
-        return "queued";
-      }
-    }
-    return latest.status;
-  } catch {
-    notice("Private status unavailable. Check Actions read access.");
-    return fallback;
-  }
-}
-
-/**
- * Watches the dispatched private Mac Air run matching `requestId`. If it disconnects/fails
- * while `!assetsReady`, re-queues a 24h private job (when offline) and falls back to cloud `macos-15`.
- */
-export async function watchPrivate({
-  tag,
-  token,
-  builderRepo,
-  builderToken,
-  commitSha,
-  requestId = "",
-  sourceRunId = "",
-  request,
-  pause = sleep,
-  now = Date.now,
-  pollMs = 30_000,
-  appearGraceMs = 3 * 60_000,
-  maxWaitMs = 35 * 60_000,
-}) {
-  const publicClient = makeApi(PUBLIC_REPO, token, request, { pause });
-  const start = now();
-
-  async function maybeRedispatchOffline() {
-    if (!builderToken || !isValidBuilderRepo(builderRepo) || !commitSha) {
-      return false;
-    }
-    const { online } = await probeBuilderRunners({ builderRepo, builderToken, request });
-    if (online) {
-      return false;
-    }
-    try {
-      const res = await dispatchPrivateBuild({
-        builderRepo,
-        builderToken,
-        payload: {
-          tag,
-          version: tag.replace(/^v/, ""),
-          commit_sha: commitSha,
-          source_repo: PUBLIC_REPO,
-          source_run_id: sourceRunId,
-          request_id: requestId,
-        },
-        request,
-      });
-      return res.ok;
-    } catch {
-      return false;
-    }
-  }
-
-  while (true) {
-    const release = await readRelease(publicClient, tag);
-    if (release.assetsReady) {
-      if (!token) {
-        return { fallbackCloud: false, reason: "already_ready", redispatched: false };
-      }
-      const { release: settled } = await finalizeReleaseSnapshot({
-        tag,
-        token,
-        client: publicClient,
-        pause,
-        now,
-      });
-      if (settled.ready) {
-        return { fallbackCloud: false, reason: "already_ready", redispatched: false };
-      }
-    }
-    const state = await privateRunState({
-      builderRepo,
-      builderToken,
-      request,
-      tag,
-      requestId,
-      pause,
-    });
-    const elapsed = now() - start;
-
-    if (state === "success") {
-      const recheck = await readRelease(publicClient, tag);
-      if (recheck.assetsReady) {
-        if (!token) {
-          return { fallbackCloud: false, reason: "private_succeeded", redispatched: false };
-        }
-        const { release: settled } = await finalizeReleaseSnapshot({
-          tag,
-          token,
-          client: publicClient,
-          pause,
-          now,
-        });
-        if (settled.ready) {
-          return { fallbackCloud: false, reason: "private_succeeded", redispatched: false };
-        }
-      }
-      return {
-        fallbackCloud: true,
-        reason: "private_succeeded_assets_missing",
-        redispatched: false,
-      };
-    }
-    if (["failure", "cancelled", "timed_out", "startup_failure", "stale"].includes(state)) {
-      const redispatched = await maybeRedispatchOffline();
-      return { fallbackCloud: true, reason: `private_failed:${state}`, redispatched };
-    }
-    if (state === "missing" && elapsed >= appearGraceMs) {
-      const redispatched = await maybeRedispatchOffline();
-      return { fallbackCloud: true, reason: "private_run_missing", redispatched };
-    }
-    if (elapsed >= maxWaitMs) {
-      return { fallbackCloud: true, reason: "private_watch_timeout", redispatched: false };
-    }
-    await pause(pollMs);
-  }
-}
-
-export async function reconcile(options) {
-  const {
-    tag,
-    attempt,
-    skip,
-    route,
-    result,
-    runId,
-    runAttempt,
-    requestId,
-    token,
-    request,
-    pause = sleep,
-  } = options;
-  if (
-    skip ||
-    !["race", "cloud", "private_runner"].includes(route) ||
-    result !== "cancelled" ||
-    ![1, 2].includes(attempt)
-  ) {
-    return undefined;
-  }
-  const client = makeApi(PUBLIC_REPO, token, request, { pause });
-  const runPath = `actions/runs/${runId}`;
-  if ((await readRelease(client, tag)).assetsReady) {
-    return undefined;
-  }
-  const { jobs = [] } = await client(`${runPath}/attempts/${runAttempt}/jobs`);
-  if (!lostQueue(jobs.find((job) => job.name === "build-macos"))) {
-    return undefined;
-  }
-  for (const delay of [0, 45_000]) {
-    if (delay) {
-      await pause(delay);
-      if ((await readRelease(client, tag)).assetsReady) {
-        return undefined;
-      }
-    }
-    const run = await client(runPath);
-    if (run.status !== "in_progress" || run.conclusion) {
-      return undefined;
-    }
-    const state = await privateRunState({ ...options, pause });
-    // Historical "success" must never suppress retry while remote assets are still incomplete.
-    if (state === "in_progress") {
-      return undefined;
-    }
-    if (!delay) {
-      continue;
-    }
-    await client(`actions/workflows/${BACKFILL_WORKFLOW}/dispatches`, "POST", {
-      ref: "main",
-      inputs: {
-        tag,
-        request_id: requestId,
-        cloud_attempt: String(attempt + 1),
-        skip_private_dispatch: "true",
-      },
-    });
-    const backup = ["queued", "waiting"].includes(state)
-      ? "，同时私有构建仍在 24h 队列兜底"
-      : "，未确认私有构建排队";
-    return `已自动补派云端第 ${attempt + 1} 轮${backup}`;
-  }
-  return undefined;
-}
-
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const env = process.env;
   const tag = env.TAG;
   const token = env.GH_TOKEN;
-  const builderRepo = env.NIPCAT_MAC_BUILDER_REPO;
   const mode = process.argv[2];
   const output = (key, value) => {
     if (env.GITHUB_OUTPUT) {
@@ -1487,42 +1203,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     output("mac_set_sha256", setHash);
   } else if (mode === "--publish") {
     output("published", String(await publish({ tag, token })));
-  } else if (mode === "--cancel-public" || mode === "--cancel-private") {
-    await cancelPeer({ tag, token, builderRepo, isPublic: mode === "--cancel-public" });
-  } else if (mode === "--watch-private") {
-    const result = await watchPrivate({
-      tag,
-      token,
-      builderRepo,
-      builderToken: env.NIPCAT_MAC_BUILDER_TOKEN,
-      commitSha: env.COMMIT_SHA,
-      requestId: env.REQUEST_ID,
-      sourceRunId: env.GITHUB_RUN_ID,
-    });
-    output("fallback_cloud", String(result.fallbackCloud));
-    console.log(JSON.stringify(result));
-    summarize(
-      result.fallbackCloud
-        ? `私有构建未完成（${result.reason}），已切换托管 macos-15 兜底${result.redispatched ? "并重排 24h 私有队列" : ""}。`
-        : `私有构建已完成（${result.reason}）。`,
-    );
-  } else if (mode === "--reconcile") {
-    const summary = await reconcile({
-      tag,
-      token,
-      builderRepo,
-      builderToken: env.NIPCAT_MAC_BUILDER_TOKEN,
-      skip: env.SKIP === "true",
-      route: env.ROUTE,
-      result: env.BUILD_RESULT,
-      attempt: Number(env.CLOUD_ATTEMPT),
-      requestId: env.REQUEST_ID,
-      runId: env.GITHUB_RUN_ID,
-      runAttempt: env.GITHUB_RUN_ATTEMPT,
-    });
-    if (summary) {
-      summarize(summary);
-    }
   } else {
     throw new Error(`Unknown macOS race command: ${mode}`);
   }

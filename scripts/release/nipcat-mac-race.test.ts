@@ -13,13 +13,10 @@ import {
   macAssetNames,
   publish,
   readRelease,
-  reconcile,
   stampDirectoryLatestMac,
   stampLatestMacManifest,
   updateDownloadBlock,
-  watchPrivate,
 } from "./nipcat-mac-race.mjs";
-import { routeMac } from "./nipcat-mac-runner-route.mjs";
 
 const TAG = "v0.1.18-nipcat.10";
 const FIXED_NOW_ISO = "2026-12-30T00:00:00.000Z";
@@ -156,68 +153,6 @@ function makeTempAssets(tag: string, salt = "data", releaseDate = "2026-12-30T00
   localDigests.set("latest-mac.yml", sha(manifestBody));
   return { names, dir, localDigests, localMeta };
 }
-
-describe("nipcat-mac-runner-route", () => {
-  it("routes online idle runner to private_runner and offline runner to race", async () => {
-    const dispatched: Array<unknown> = [];
-    const online = await routeMac({
-      builderRepo: "NipcatStudio/orca-mac-runner",
-      builderToken: "tok",
-      dispatch: { tag: TAG, commit_sha: "a".repeat(40) },
-      request: async (url, init) => {
-        if (String(url).includes("/actions/runners")) {
-          return jsonResponse({
-            total_count: 1,
-            runners: [
-              {
-                name: "mac-air",
-                status: "online",
-                busy: false,
-                labels: [{ name: "self-hosted" }, { name: "macOS" }, { name: "ARM64" }],
-              },
-            ],
-          });
-        }
-        dispatched.push(JSON.parse(String(init?.body)));
-        return jsonResponse(undefined, 204);
-      },
-    });
-    expect(online.route).toBe("private_runner");
-    expect(dispatched).toHaveLength(1);
-
-    const offline = await routeMac({
-      builderRepo: "NipcatStudio/orca-mac-runner",
-      builderToken: "tok",
-      dispatch: { tag: TAG, commit_sha: "a".repeat(40) },
-      request: async (url) => {
-        if (String(url).includes("/actions/runners")) {
-          return jsonResponse({
-            total_count: 1,
-            runners: [
-              {
-                name: "mac-air",
-                status: "offline",
-                busy: false,
-                labels: [{ name: "self-hosted" }, { name: "macOS" }, { name: "ARM64" }],
-              },
-            ],
-          });
-        }
-        return jsonResponse(undefined, 204);
-      },
-    });
-    expect(offline.route).toBe("race");
-  });
-
-  it("refuses routing back into the public t3code repo", async () => {
-    const res = await routeMac({
-      builderRepo: "NipcatStudio/t3code",
-      builderToken: "tok",
-      dispatch: { tag: TAG },
-    });
-    expect(res.route).toBe("cloud");
-  });
-});
 
 describe("nipcat-mac-race", () => {
   it("cleans premature latest-mac.yml even when dmg+zip exist without blockmaps, uploads latest-mac.yml last, and finalizes SHA+notes", async () => {
@@ -513,137 +448,6 @@ describe("nipcat-mac-race", () => {
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("retries transient 502 in watchPrivate, re-queues offline on failure, and isolates by requestId", async () => {
-    let releaseGets = 0;
-    let redispatches = 0;
-    const result = await watchPrivate({
-      tag: TAG,
-      token: "pub",
-      builderRepo: "NipcatStudio/orca-mac-runner",
-      builderToken: "priv",
-      commitSha: "b".repeat(40),
-      requestId: "req-42",
-      pollMs: 1,
-      pause: async () => undefined,
-      request: async (url, init) => {
-        const u = String(url);
-        if (u.includes(`/releases/tags/${TAG}`)) {
-          releaseGets += 1;
-          if (releaseGets === 1) {
-            return jsonResponse({ message: "bad gateway" }, 502);
-          }
-          return jsonResponse({ id: 7, tag_name: TAG, draft: false, body: "", assets: [] });
-        }
-        if (u.includes("/actions/workflows/build-t3code-macos.yml/runs")) {
-          return jsonResponse({
-            workflow_runs: [
-              {
-                id: 98,
-                display_title: `Private T3 Code macOS Build ${TAG} #old`,
-                status: "completed",
-                conclusion: "success",
-                created_at: FIXED_NOW_ISO,
-              },
-              {
-                id: 99,
-                display_title: `Private T3 Code macOS Build ${TAG} #req-42`,
-                status: "completed",
-                conclusion: "failure",
-                created_at: FIXED_NOW_ISO,
-              },
-            ],
-          });
-        }
-        if (u.includes("/actions/runners")) {
-          return jsonResponse({
-            total_count: 1,
-            runners: [
-              {
-                name: "mac-air",
-                status: "offline",
-                busy: false,
-                labels: [{ name: "self-hosted" }, { name: "macOS" }, { name: "ARM64" }],
-              },
-            ],
-          });
-        }
-        if (init?.method === "POST" && u.endsWith("/dispatches")) {
-          redispatches += 1;
-          return jsonResponse(undefined, 204);
-        }
-        throw new Error(`Unexpected request: ${u}`);
-      },
-    });
-    expect(releaseGets).toBe(2);
-    expect(result).toEqual({
-      fallbackCloud: true,
-      reason: "private_failed:failure",
-      redispatched: true,
-    });
-    expect(redispatches).toBe(1);
-  });
-
-  it("reconciles dropped cloud queue jobs even when a historical private run succeeded", async () => {
-    let dispatched = 0;
-    const summary = await reconcile({
-      tag: TAG,
-      token: "pub",
-      builderRepo: "NipcatStudio/orca-mac-runner",
-      builderToken: "priv",
-      skip: false,
-      route: "race",
-      result: "cancelled",
-      attempt: 1,
-      requestId: "req-1",
-      runId: "10",
-      runAttempt: "1",
-      pause: async () => undefined,
-      request: async (url, init) => {
-        const u = String(url);
-        if (u.includes(`/releases/tags/${TAG}`)) {
-          return jsonResponse({ id: 7, tag_name: TAG, draft: false, body: "", assets: [] });
-        }
-        if (u.endsWith("/attempts/1/jobs")) {
-          return jsonResponse({
-            jobs: [
-              {
-                name: "build-macos",
-                conclusion: "cancelled",
-                runner_name: null,
-                steps: [],
-                created_at: "2026-12-30T00:00:00Z",
-                completed_at: "2026-12-30T00:20:00Z",
-              },
-            ],
-          });
-        }
-        if (u.endsWith("/actions/runs/10")) {
-          return jsonResponse({ status: "in_progress", conclusion: null });
-        }
-        if (u.includes("/build-t3code-macos.yml/runs")) {
-          return jsonResponse({
-            workflow_runs: [
-              {
-                id: 55,
-                display_title: `Private T3 Code macOS Build ${TAG} #req-1`,
-                status: "completed",
-                conclusion: "success",
-                created_at: "2025-12-30T00:00:00Z",
-              },
-            ],
-          });
-        }
-        if (init?.method === "POST" && u.includes("/nipcat-macos-backfill.yml/dispatches")) {
-          dispatched += 1;
-          return jsonResponse(undefined, 204);
-        }
-        throw new Error(`Unexpected request: ${u}`);
-      },
-    });
-    expect(dispatched).toBe(1);
-    expect(summary).toContain("第 2 轮");
   });
 
   it("updates download marker block, appends missing block for legacy notes, and builds deterministic SHA256SUMS", () => {
