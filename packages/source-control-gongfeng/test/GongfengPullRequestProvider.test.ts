@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Tracer from "effect/Tracer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import type * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -368,6 +369,301 @@ describe("GongfengCredentials three-tier chain & host isolation", () => {
 });
 
 describe("GongfengPullRequestProvider & GongfengSourceControlProvider", () => {
+  it.effect("traces JSON syntax and schema failures without recording response data", () => {
+    const spans: Array<Tracer.NativeSpan> = [];
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        spans.push(span);
+        return span;
+      },
+    });
+    const server = fakeGongfeng((req) => {
+      if (req.path === "/invalid") return new Response("private-body");
+      if (req.path === "/list") return { body: [{ "private-key": "private-value" }] };
+      return { body: { files: [{ a_mode: { value: "private-value" } }] } };
+    });
+    return Effect.gen(function* () {
+      const api = yield* GongfengApi.GongfengApi;
+      const input = { host: target.host, operation: "getDiff", path: "/changes" };
+      const schema = Schema.Struct({ files: Schema.Array(Schema.Struct({ a_mode: Schema.Int })) });
+      const mismatch = yield* api.json(input, schema).pipe(Effect.flip, Effect.withSpan("changes"));
+      const invalid = yield* api
+        .json({ ...input, path: "/invalid" }, schema)
+        .pipe(Effect.flip, Effect.withSpan("invalid"));
+      const list = yield* api
+        .pages(
+          { ...input, operation: "listChangeRequests", path: "/list" },
+          Schema.Record(Schema.String, Schema.Int),
+        )
+        .pipe(Effect.flip);
+      assert.strictEqual(mismatch.detail, "Tencent Gongfeng returned an unreadable JSON response.");
+      assert.strictEqual(invalid.detail, mismatch.detail);
+      assert.strictEqual(list.detail, "Tencent Gongfeng returned an unreadable paged list.");
+      const diagnostics = spans
+        .filter((span) => span.attributes.has("gongfeng.decode.failure"))
+        .map(({ attributes }) => [
+          attributes.get("gongfeng.operation"),
+          attributes.get("gongfeng.decode.failure"),
+          attributes.get("gongfeng.decode.path"),
+        ]);
+      assert.deepStrictEqual(diagnostics, [
+        ["getDiff", "schema", "$.files[0].a_mode"],
+        ["getDiff", "json", undefined],
+        ["listChangeRequests", "schema", "$[0].*"],
+      ]);
+      const attributes = spans.flatMap((span) => [...span.attributes]);
+      assert.notInclude(encodeJson(attributes), "private-");
+    }).pipe(Effect.provide(server.layer), Effect.withTracer(tracer));
+  });
+
+  it("keeps edited renames, quotes unsafe paths and leaves complete patches intact", () => {
+    const patch = GongfengPullRequestProvider.buildGongfengUnifiedPatch([
+      {
+        old_path: "before.ts",
+        new_path: "after\tname.ts",
+        renamed_file: true,
+        diff: "@@ -1 +1 @@\r\n-old\r\n+new\r\n",
+      },
+    ]);
+    assert.include(
+      patch,
+      'similarity index 0%\nrename from before.ts\nrename to "after\\tname.ts"\n',
+    );
+    assert.include(patch, '--- a/before.ts\n+++ "b/after\\tname.ts"\n@@ -1 +1 @@\n-old\n+new\n');
+    assert.strictEqual(
+      GongfengPullRequestProvider.buildGongfengUnifiedPatch([
+        { new_path: "after\tname.ts", diff: patch },
+      ]),
+      patch,
+    );
+  });
+
+  it.effect(
+    "uses v3 files for details and patches without fetching changes for lists, previews or polls",
+    () => {
+      const mr = {
+        ...sampleMr,
+        changes_count: undefined,
+        web_url: null,
+        merge_status: null,
+        reviewers: [{ reviewer: { username: "bob" } }],
+        labels: [{ name: "backend", color: "#abcdef" }],
+      };
+      const server = fakeGongfeng((req) => {
+        if (req.path.endsWith("/merge_requests")) return { body: [mr] };
+        if (req.path.endsWith("/iid/42")) return { body: mr };
+        assert.strictEqual(
+          req.path,
+          "/projects/example-org%2Fexample-repo/merge_request/90042/changes",
+        );
+        return {
+          body: {
+            files: [
+              {
+                old_path: "src/example.ts",
+                new_path: "src/example.ts",
+                a_mode: 33188,
+                b_mode: 33188,
+                new_file: false,
+                renamed_file: false,
+                deleted_file: false,
+                is_too_large: false,
+                is_collapse: false,
+                additions: 2,
+                deletions: 1,
+                diff: "@@ -1 +1,2 @@\n-old\n+first\n+second\n",
+              },
+              {
+                old_path: "/dev/null",
+                new_path: "new.sh",
+                a_mode: 0,
+                b_mode: 33261,
+                new_file: true,
+                diff: "@@ -0,0 +1 @@\n+hello\n\\ No newline at end of file\n",
+                additions: 1,
+                deletions: 0,
+              },
+              {
+                old_path: "gone",
+                new_path: "/dev/null",
+                a_mode: 33188,
+                b_mode: 0,
+                deleted_file: true,
+                diff: "@@ -1 +0,0 @@\n-gone\n",
+              },
+              {
+                old_path: "old",
+                new_path: "new",
+                a_mode: 40960,
+                b_mode: 57344,
+                renamed_file: true,
+                diff: "",
+              },
+              { new_path: "huge", is_too_large: true, diff: null, additions: 80, deletions: 12 },
+              { new_path: "hidden", is_collapse: true, diff: "", additions: 7, deletions: 3 },
+              { new_path: "empty", new_file: true, b_mode: 33188, diff: "" },
+            ],
+          },
+        };
+      });
+      return Effect.gen(function* () {
+        const provider = yield* GongfengPullRequestProvider.make;
+        const page = yield* provider.listChangeRequests({
+          ...target,
+          state: "open",
+          involvement: "all",
+          viewer: "alice",
+          limit: 20,
+        });
+        assert.strictEqual(page.items[0]?.url, sampleMr.web_url);
+        assert.deepStrictEqual(page.items[0]?.reviewRequestLogins, ["bob"]);
+        assert.strictEqual(page.items[0]?.labels[0]?.color, "#abcdef");
+        yield* provider.getChangeRequestPreview!(target);
+        const summary = yield* provider.getChangeRequestSummary!(target);
+        assert.isUndefined(summary.additions);
+        assert.isUndefined(summary.changedFiles);
+        const reads = () => server.sent.filter((r) => r.path.endsWith("/changes")).length;
+        assert.strictEqual(reads(), 0);
+        const detail = yield* provider.getChangeRequest(target);
+        assert.strictEqual(detail.changedFiles, 7);
+        assert.strictEqual(detail.additions, 90);
+        assert.strictEqual(detail.deletions, 17);
+        assert.strictEqual(detail.mergeability, "unknown");
+        const diff = yield* provider.getDiff(target);
+        assert.isTrue(diff.truncated);
+        assert.notInclude(diff.patch, "//dev/null");
+        assert.include(
+          diff.patch,
+          "diff --git a/src/example.ts b/src/example.ts\n--- a/src/example.ts\n+++ b/src/example.ts\n@@ -1 +1,2 @@\n-old\n+first\n+second\n",
+        );
+        assert.include(
+          diff.patch,
+          "diff --git a/new.sh b/new.sh\nnew file mode 100755\n--- /dev/null\n+++ b/new.sh\n@@",
+        );
+        assert.include(
+          diff.patch,
+          "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n",
+        );
+        assert.include(diff.patch, "diff --git a/empty b/empty\nnew file mode 100644\n");
+        assert.deepStrictEqual(diff.omittedFileStats, [
+          { path: "huge", additions: 80, deletions: 12 },
+          { path: "hidden", additions: 7, deletions: 3 },
+        ]);
+        for (const path of ["old", "new"]) {
+          const one = yield* provider.getDiff({ ...target, path });
+          assert.strictEqual(
+            one.patch,
+            "diff --git a/old b/new\nold mode 120000\nnew mode 160000\nsimilarity index 100%\nrename from old\nrename to new\n",
+          );
+          assert.isFalse(one.truncated);
+        }
+        assert.strictEqual((yield* provider.getDiff({ ...target, path: "/dev/null" })).patch, "");
+        assert.strictEqual(reads(), 1);
+        yield* provider.forgetChangeRequestReads!({ repository: target.repository, number: 42 });
+        yield* provider.getDiff(target);
+        assert.strictEqual(reads(), 2);
+      }).pipe(Effect.provide(server.layer));
+    },
+  );
+
+  it.effect(
+    "keeps the MR readable on changes failure and retries only when diff is requested",
+    () => {
+      let attempts = 0;
+      const server = fakeGongfeng((req) => {
+        if (req.path.endsWith("/iid/42"))
+          return { body: { ...sampleMr, changes_count: undefined } };
+        if (++attempts === 1) return { status: 500, body: { message: "server error" } };
+        return {
+          body: { files_total: 17, files: [{ new_path: "file", diff: "", is_collapse: true }] },
+        };
+      });
+      return Effect.gen(function* () {
+        const provider = yield* GongfengPullRequestProvider.make;
+        assert.strictEqual((yield* provider.getChangeRequest(target)).title, sampleMr.title);
+        assert.strictEqual(attempts, 1);
+        assert.isTrue((yield* provider.getDiff(target)).truncated);
+        assert.strictEqual((yield* provider.getChangeRequest(target)).changedFiles, 17);
+        assert.strictEqual(attempts, 2);
+      }).pipe(Effect.provide(server.layer));
+    },
+  );
+
+  it.effect(
+    "sends one JSON PUT per action with the global ID, retaining HTTP errors without replay",
+    () => {
+      const server = fakeGongfeng((req) => {
+        if (req.method === "GET") return { body: sampleMr };
+        if (req.path.endsWith("/merge"))
+          return {
+            status: 500,
+            body: { message: "server error" },
+            headers: { "x-request-id": "test-id" },
+          };
+        return { body: sampleMr };
+      });
+      return Effect.gen(function* () {
+        const provider = yield* GongfengPullRequestProvider.make;
+        const ref = { ...target, repository: "Team/Repo" };
+        const error = yield* provider
+          .runAction({
+            ...ref,
+            action: "merge",
+            mergeMethod: "merge",
+            expectedHeadSha: sampleMr.source_commit,
+          })
+          .pipe(Effect.flip);
+        assert.include(error.detail, "HTTP 500");
+        assert.include(error.detail, "server error");
+        yield* provider.runAction({ ...ref, action: "close" });
+        yield* provider.runAction({ ...ref, action: "reopen" });
+        assert.deepStrictEqual(
+          server.sent.map(({ method, path, body }) => [method, path, body]),
+          [
+            ["GET", "/projects/Team%2FRepo/merge_request/iid/42", undefined],
+            ["PUT", "/projects/Team%2FRepo/merge_request/90042/merge", {}],
+            ["PUT", "/projects/Team%2FRepo/merge_request/90042", { state_event: "close" }],
+            ["PUT", "/projects/Team%2FRepo/merge_request/90042", { state_event: "reopen" }],
+          ],
+        );
+        for (const request of server.sent.slice(1))
+          assert.strictEqual(request.headers["content-type"], "application/json");
+      }).pipe(Effect.provide(server.layer));
+    },
+  );
+
+  it.effect("reads only the existing side of v3 files and preserves errors on that side", () => {
+    const server = fakeGongfeng((req) => {
+      if (req.path.endsWith("/iid/42")) return { body: sampleMr };
+      assert.strictEqual(req.path, "/projects/example-org%2Fexample-repo/repository/files");
+      if (req.query.get("ref") === sampleMr.source_commit) {
+        assert.strictEqual(req.query.get("file_path"), "a b/中.ts");
+        return { body: { encoding: "base64", content: "5Lit\n5paH" } };
+      }
+      return { status: 404, body: { message: "missing" } };
+    });
+    return Effect.gen(function* () {
+      const provider = yield* GongfengPullRequestProvider.make;
+      const read = provider.getDiffFileContents!;
+      const file = yield* read({
+        ...target,
+        changeType: "new",
+        oldPath: "/dev/null",
+        newPath: "a b/中.ts",
+      });
+      assert.deepStrictEqual(file, { oldContents: "", newContents: "中文" });
+      const failure = yield* read({
+        ...target,
+        changeType: "deleted",
+        oldPath: "a",
+        newPath: "/dev/null",
+      }).pipe(Effect.flip);
+      assert.strictEqual(failure.reason, "not-found");
+      assert.strictEqual(server.sent.filter((r) => r.path.endsWith("/files")).length, 2);
+    }).pipe(Effect.provide(server.layer));
+  });
+
   it.effect(
     "caches iid -> globalId, builds unified diff with overflow flag, decodes Base64 files, and rejects cross-origin redirects",
     () => {
@@ -589,6 +885,7 @@ describe("GongfengPullRequestProvider & GongfengSourceControlProvider", () => {
               },
               {
                 id: 30,
+                parent_id: 0,
                 body: "Standalone note",
                 author: { username: "carol" },
                 created_at: "2026-12-25T10:05:00Z",

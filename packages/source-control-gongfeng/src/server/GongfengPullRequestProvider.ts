@@ -16,6 +16,7 @@ import type {
   PullRequestThreadComment,
   PullRequestViewerPermissions,
 } from "@t3tools/contracts/pullRequest";
+import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import {
   PullRequestProviderError,
   type ProviderChangeRequest,
@@ -27,8 +28,11 @@ import {
   type PullRequestProviderApi,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { toIsoUtc } from "@t3tools/source-control-core/server/pullRequestUtils";
+import * as Cache from "effect/Cache";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -82,6 +86,11 @@ const GongfengReviewerRaw = Schema.Struct({
 });
 type GongfengReviewerRaw = typeof GongfengReviewerRaw.Type;
 
+const lineStats = {
+  additions: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  deletions: Schema.optional(Schema.NullOr(NonNegativeInt)),
+};
+
 const GongfengMergeRequestRaw = Schema.Struct({
   id: Schema.Number,
   iid: Schema.Number,
@@ -108,17 +117,23 @@ const GongfengMergeRequestRaw = Schema.Struct({
   assignees: Schema.optional(Schema.NullOr(Schema.Array(GongfengActorRaw))),
   reviewers: Schema.optional(Schema.NullOr(Schema.Array(GongfengReviewerRaw))),
   labels: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
+  ...lineStats,
   changes_count: Schema.optional(Schema.NullOr(Schema.Union([Schema.Number, Schema.String]))),
   source_project_id: Schema.optional(Schema.NullOr(Schema.Number)),
   target_project_id: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 type GongfengMergeRequestRaw = typeof GongfengMergeRequestRaw.Type;
 
+// Gongfeng v3 sends decimal modes (33188), while Git-style responses use octal strings ("100644").
+const fileMode = Schema.optional(Schema.NullOr(Schema.Union([NonNegativeInt, Schema.String])));
 const GongfengChangeEntryRaw = Schema.Struct({
   old_path: Schema.optional(Schema.NullOr(Schema.String)),
   new_path: Schema.optional(Schema.NullOr(Schema.String)),
-  a_mode: Schema.optional(Schema.NullOr(Schema.String)),
-  b_mode: Schema.optional(Schema.NullOr(Schema.String)),
+  a_mode: fileMode,
+  b_mode: fileMode,
+  ...lineStats,
+  is_too_large: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  is_collapse: Schema.optional(Schema.NullOr(Schema.Boolean)),
   new_file: Schema.optional(Schema.NullOr(Schema.Boolean)),
   renamed_file: Schema.optional(Schema.NullOr(Schema.Boolean)),
   deleted_file: Schema.optional(Schema.NullOr(Schema.Boolean)),
@@ -132,14 +147,19 @@ const GongfengChangesResponseRaw = Schema.Struct({
   over_flow: Schema.optional(Schema.NullOr(Schema.Boolean)),
   overflow: Schema.optional(Schema.NullOr(Schema.Boolean)),
   compare_timeout: Schema.optional(Schema.NullOr(Schema.Boolean)),
-  files_total: Schema.optional(Schema.NullOr(Schema.Number)),
+  files_total: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  ...lineStats,
 });
+
+function changeFiles(doc: typeof GongfengChangesResponseRaw.Type | null) {
+  return doc?.files ?? doc?.changes ?? [];
+}
 
 const GongfengRepositoryFileRaw = Schema.Struct({
   file_name: Schema.optional(Schema.NullOr(Schema.String)),
   file_path: Schema.optional(Schema.NullOr(Schema.String)),
   encoding: Schema.optional(Schema.NullOr(Schema.String)),
-  content: Schema.optional(Schema.NullOr(Schema.String)),
+  content: Schema.String,
 });
 
 export interface GongfengRawNote {
@@ -293,8 +313,8 @@ function toProviderChangeRequest(
     state: mapGongfengState(mr.state),
     isDraft: isGongfengDraft(mr),
     mergeability: mapMergeability(mr.merge_status),
-    additions: 0,
-    deletions: 0,
+    additions: mr.additions ?? 0,
+    deletions: mr.deletions ?? 0,
     createdAt,
     closedAt: mr.closed_at ? safeIso(mr.closed_at) : null,
     mergedAt: mr.merged_at ? safeIso(mr.merged_at) : null,
@@ -304,48 +324,92 @@ function toProviderChangeRequest(
   };
 }
 
-/**
- * Assemble a standard unified `diff --git` patch from Gongfeng v3 `/changes` entries.
- */
+function gitMode(value: GongfengChangeEntryRaw["a_mode"]) {
+  const mode = typeof value === "string" ? value.trim() : value;
+  if (typeof mode === "string" && /^[0-7]{6}$/u.test(mode)) return mode;
+  const number = Number(mode);
+  return Number.isSafeInteger(number) && number > 0 ? number.toString(8) : null;
+}
+
+function changePaths(entry: GongfengChangeEntryRaw) {
+  const before = entry.old_path === "/dev/null" ? null : entry.old_path;
+  const after = entry.new_path === "/dev/null" ? null : entry.new_path;
+  const added = entry.new_file || entry.old_path === "/dev/null";
+  const deleted = entry.deleted_file || entry.new_path === "/dev/null";
+  const path = (deleted ? before : after) || before || after;
+  if (!path) return null;
+  return {
+    path,
+    oldPath: added ? path : before || path,
+    newPath: deleted ? path : after || path,
+    added,
+    deleted,
+  };
+}
+
+function changeStats(entry: GongfengChangeEntryRaw) {
+  if (entry.additions != null && entry.deletions != null) {
+    return { additions: entry.additions, deletions: entry.deletions };
+  }
+  let additions = 0;
+  let deletions = 0;
+  let inHunk = false;
+  for (const line of (entry.diff ?? "").split("\n")) {
+    if (line.startsWith("@@ ")) inHunk = true;
+    if (!inHunk) continue;
+    if (line.startsWith("+")) additions++;
+    if (line.startsWith("-")) deletions++;
+  }
+  return { additions: entry.additions ?? additions, deletions: entry.deletions ?? deletions };
+}
+
+function omitted(entry: GongfengChangeEntryRaw) {
+  return Boolean(
+    entry.is_too_large ||
+    entry.is_collapse ||
+    (!entry.diff && (entry.additions || entry.deletions)),
+  );
+}
+
 export function buildGongfengUnifiedPatch(entries: ReadonlyArray<GongfengChangeEntryRaw>): string {
   const chunks: Array<string> = [];
   for (const entry of entries) {
-    const oldPath = (entry.old_path ?? entry.new_path ?? "").trim();
-    const newPath = (entry.new_path ?? entry.old_path ?? "").trim();
-    if (!oldPath && !newPath) continue;
+    const paths = changePaths(entry);
+    if (!paths) continue;
+    const { oldPath, newPath, added, deleted } = paths;
     const rawDiff = (entry.diff ?? "").replace(/\r\n/gu, "\n");
     if (rawDiff.startsWith("diff --git ")) {
       chunks.push(rawDiff.endsWith("\n") ? rawDiff : `${rawDiff}\n`);
       continue;
     }
-    const lines: Array<string> = [`diff --git a/${oldPath} b/${newPath}`];
-    if (entry.new_file) {
-      lines.push(`new file mode ${entry.b_mode?.trim() || "100644"}`);
-    } else if (entry.deleted_file) {
-      lines.push(`deleted file mode ${entry.a_mode?.trim() || "100644"}`);
-    } else if (entry.renamed_file) {
-      if (entry.a_mode && entry.b_mode && entry.a_mode !== entry.b_mode) {
-        lines.push(`old mode ${entry.a_mode.trim()}`);
-        lines.push(`new mode ${entry.b_mode.trim()}`);
-      }
-      lines.push(`rename from ${oldPath}`);
-      lines.push(`rename to ${newPath}`);
-    } else if (entry.a_mode && entry.b_mode && entry.a_mode !== entry.b_mode) {
-      lines.push(`old mode ${entry.a_mode.trim()}`);
-      lines.push(`new mode ${entry.b_mode.trim()}`);
-    }
-
-    const hasFileHeaders = rawDiff.startsWith("--- ") || rawDiff.startsWith("Binary files ");
-    if (!hasFileHeaders && rawDiff.length > 0) {
-      lines.push(`--- ${entry.new_file ? "/dev/null" : `a/${oldPath}`}`);
-      lines.push(`+++ ${entry.deleted_file ? "/dev/null" : `b/${newPath}`}`);
-    }
-    const header = `${lines.join("\n")}\n`;
-    if (rawDiff.length === 0) {
-      chunks.push(header);
+    const from = quoteGitPatchPath(`a/${oldPath}`);
+    const to = quoteGitPatchPath(`b/${newPath}`);
+    const lines = [`diff --git ${from} ${to}`];
+    const before = gitMode(entry.a_mode);
+    const after = gitMode(entry.b_mode);
+    if (added) {
+      lines.push(`new file mode ${after ?? "100644"}`);
+    } else if (deleted) {
+      lines.push(`deleted file mode ${before ?? "100644"}`);
     } else {
-      chunks.push(`${header}${rawDiff.endsWith("\n") ? rawDiff : `${rawDiff}\n`}`);
+      if (before && after && before !== after) {
+        lines.push(`old mode ${before}`, `new mode ${after}`);
+      }
+      if (entry.renamed_file) {
+        // Pierre uses this header to distinguish a pure rename from a rename with edits.
+        lines.push(
+          `similarity index ${rawDiff || omitted(entry) ? 0 : 100}%`,
+          `rename from ${quoteGitPatchPath(oldPath)}`,
+          `rename to ${quoteGitPatchPath(newPath)}`,
+        );
+      }
     }
+    if (rawDiff && !rawDiff.startsWith("--- ") && !rawDiff.startsWith("Binary files ")) {
+      lines.push(`--- ${added ? "/dev/null" : from}`);
+      lines.push(`+++ ${deleted ? "/dev/null" : to}`);
+    }
+    if (rawDiff) lines.push(rawDiff.replace(/\n$/u, ""));
+    chunks.push(`${lines.join("\n")}\n`);
   }
   return chunks.join("");
 }
@@ -369,7 +433,7 @@ export function gongfengThreads(
     if (note.system) continue;
     const key = String(note.id).trim();
     if (!key) continue;
-    const rawParent = note.parent_id ?? container;
+    const rawParent = Number(note.parent_id) === 0 ? container : (note.parent_id ?? container);
     if (rawParent !== null && rawParent !== undefined && String(rawParent).trim() !== "") {
       parents.set(key, String(rawParent).trim());
     }
@@ -420,7 +484,7 @@ export function gongfengThreads(
 
   const threads: Array<GongfengVirtualThread> = [];
   for (const [key, rootNote] of notes.entries()) {
-    if (parents.has(key)) continue;
+    if (notes.has(parents.get(key) ?? "")) continue;
     const group: Array<GongfengRawNote> = [rootNote];
     const seenGroup = new Set<string>([key]);
     for (let index = 0; index < group.length; index++) {
@@ -573,6 +637,39 @@ export const make = Effect.gen(function* () {
       })
       .pipe(mapError(operation));
 
+  // v3 returns all patches with the file counts. Share that response briefly with the code tab.
+  const changes = yield* Cache.makeWith(
+    ({
+      host,
+      repository,
+      globalId,
+    }: {
+      host: string;
+      repository: string;
+      number: number;
+      globalId: number;
+    }) =>
+      api.json(
+        {
+          host,
+          operation: "getDiff",
+          path: `/projects/${GongfengApi.encodeGongfengProjectPath(repository)}/merge_request/${globalId}/changes`,
+        },
+        GongfengChangesResponseRaw,
+      ),
+    {
+      capacity: 2,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.seconds(15) : Duration.zero),
+    },
+  );
+  const readChanges = (input: ProviderRepositoryRef & { number: number }, globalId: number) =>
+    Cache.get(changes, {
+      host: input.host,
+      repository: input.repository,
+      number: input.number,
+      globalId,
+    });
+
   const createReviewThread: GongfengPullRequestProviderExtras["createReviewThread"] = Effect.fn(
     "GongfengPullRequestProvider.createReviewThread",
   )(function* (input) {
@@ -646,14 +743,7 @@ export const make = Effect.gen(function* () {
         },
         GongfengRepositoryFileRaw,
       )
-      .pipe(
-        Effect.catchIf(
-          (err) => err.status === 404,
-          () => Effect.succeed({ content: "", encoding: "text" }),
-        ),
-        mapError("getDiffFileContents"),
-      );
-    if (!file.content) return "";
+      .pipe(mapError("getDiffFileContents"));
     return decodeBase64Utf8(file.content, file.encoding);
   });
 
@@ -697,17 +787,12 @@ export const make = Effect.gen(function* () {
           state: stateParam,
           order_by: "updated_at",
           sort: "desc",
-          ...(input.query ? { search: input.query } : {}),
-          ...(input.involvement === "authored" && currentUser ? { author_id: currentUser.id } : {}),
         };
 
         const viewerLogin = (currentUser?.username ?? input.viewer).trim().toLowerCase();
         const items: Array<ProviderChangeRequest> = [];
-        const isClientFiltered = input.involvement === "reviewing";
-        const maxScanPages = isClientFiltered ? 3 : 1;
-        const perPage = isClientFiltered
-          ? Math.min(Math.max(input.limit, 20), 100)
-          : Math.min(Math.max(input.limit, 1), 100);
+        const maxScanPages = input.involvement === "all" ? 1 : 3;
+        const perPage = Math.min(Math.max(input.limit, 1), 100);
 
         let currentPage = startPage;
         let nextPage: number | null = null;
@@ -774,17 +859,52 @@ export const make = Effect.gen(function* () {
       },
     ),
 
+    getChangeRequestPreview: Effect.fn("GongfengPullRequestProvider.getChangeRequestPreview")(
+      function* (input) {
+        return toProviderChangeRequest(
+          input,
+          yield* readMrDetail("getChangeRequestPreview", input),
+        );
+      },
+    ),
+
+    getChangeRequestSummary: Effect.fn("GongfengPullRequestProvider.getChangeRequestSummary")(
+      function* (input) {
+        const mr = yield* readMrDetail("getChangeRequestSummary", input);
+        const headSha = mr.source_commit?.trim() || mr.sha?.trim();
+        return {
+          ...toProviderChangeRequest(input, mr),
+          additions: mr.additions ?? undefined,
+          deletions: mr.deletions ?? undefined,
+          ...(headSha ? { headSha } : {}),
+        };
+      },
+    ),
+
     getChangeRequest: Effect.fn("GongfengPullRequestProvider.getChangeRequest")(function* (input) {
       const mr = yield* readMrDetail("getChangeRequest", input);
       const base = toProviderChangeRequest(input, mr);
       const reviewers = extractReviewers(mr);
       const headSha = mr.source_commit?.trim() || mr.sha?.trim() || null;
-      const changedFilesRaw =
-        typeof mr.changes_count === "number"
-          ? mr.changes_count
-          : typeof mr.changes_count === "string" && /^\d+$/u.test(mr.changes_count)
-            ? Number(mr.changes_count)
-            : 0;
+      const count =
+        mr.changes_count != null && /^\d+$/u.test(String(mr.changes_count))
+          ? Number(mr.changes_count)
+          : undefined;
+      const changesDoc =
+        count === undefined || (count > 0 && (mr.additions == null || mr.deletions == null))
+          ? yield* readChanges(input, mr.id).pipe(
+              Effect.timeout("5 seconds"),
+              Effect.orElseSucceed(() => null),
+            )
+          : null;
+      const rows = changeFiles(changesDoc);
+      let additions = 0;
+      let deletions = 0;
+      for (const row of rows) {
+        const stats = changeStats(row);
+        additions += stats.additions;
+        deletions += stats.deletions;
+      }
       const viewerPermissions: PullRequestViewerPermissions = {
         actions: [...CAPABILITIES.actions],
         comment: true,
@@ -796,7 +916,9 @@ export const make = Effect.gen(function* () {
         ...base,
         headSha,
         body: mr.description ?? "",
-        changedFiles: changedFilesRaw,
+        changedFiles: Math.max(count ?? 0, changesDoc?.files_total ?? 0, rows.length),
+        additions: mr.additions ?? changesDoc?.additions ?? additions,
+        deletions: mr.deletions ?? changesDoc?.deletions ?? deletions,
         mergedAt: mr.merged_at ? safeIso(mr.merged_at) : null,
         mergeCommitSha: mr.merge_commit_sha?.trim() || null,
         closedAt: mr.closed_at ? safeIso(mr.closed_at) : null,
@@ -811,12 +933,22 @@ export const make = Effect.gen(function* () {
       } satisfies ProviderChangeRequestDetail;
     }),
 
-    forgetChangeRequestReads: (scope?: {
-      readonly host?: string;
-      readonly repository: string;
-      readonly number?: number;
-    }) =>
-      Effect.sync(() => {
+    forgetChangeRequestReads: Effect.fn("GongfengPullRequestProvider.forgetChangeRequestReads")(
+      function* (scope?: {
+        readonly host?: string;
+        readonly repository: string;
+        readonly number?: number;
+      }) {
+        for (const key of Array.from(yield* Cache.keys(changes))) {
+          if (
+            !scope ||
+            (key.repository.toLowerCase() === scope.repository.toLowerCase() &&
+              (scope.host === undefined || key.host.toLowerCase() === scope.host.toLowerCase()) &&
+              (scope.number === undefined || key.number === scope.number))
+          ) {
+            yield* Cache.invalidate(changes, key);
+          }
+        }
         api.forgetMergeRequestGlobalId(
           scope
             ? {
@@ -826,26 +958,24 @@ export const make = Effect.gen(function* () {
               }
             : undefined,
         );
-      }),
+      },
+    ),
 
     getDiff: Effect.fn("GongfengPullRequestProvider.getDiff")(function* (input) {
       const globalId = yield* resolveGlobalId("getDiff", input);
-      const encoded = GongfengApi.encodeGongfengProjectPath(input.repository);
-      const doc = yield* api
-        .json(
-          {
-            host: input.host,
-            operation: "getDiff",
-            path: `/projects/${encoded}/merge_request/${globalId}/changes`,
-          },
-          GongfengChangesResponseRaw,
-        )
-        .pipe(mapError("getDiff"));
-      const rows = doc.changes ?? doc.files ?? [];
+      const doc = yield* readChanges(input, globalId).pipe(mapError("getDiff"));
+      const rows = changeFiles(doc);
       const filtered = input.path
-        ? rows.filter((row) => row.new_path === input.path || row.old_path === input.path)
+        ? rows.filter((row) => {
+            const paths = changePaths(row);
+            return paths?.newPath === input.path || paths?.oldPath === input.path;
+          })
         : rows;
-      const truncated = Boolean(
+      const omittedFileStats = filtered.flatMap((row) => {
+        const paths = changePaths(row);
+        return paths && omitted(row) ? [{ path: paths.path, ...changeStats(row) }] : [];
+      });
+      const incomplete = Boolean(
         doc.over_flow ||
         doc.overflow ||
         doc.compare_timeout ||
@@ -853,7 +983,8 @@ export const make = Effect.gen(function* () {
       );
       return {
         patch: buildGongfengUnifiedPatch(filtered),
-        truncated,
+        truncated: omittedFileStats.length > 0 || (incomplete && (!input.path || !filtered.length)),
+        ...(omittedFileStats.length ? { omittedFileStats } : {}),
         nextCursor: null,
       } satisfies ProviderDiffSlice;
     }),
@@ -1007,6 +1138,7 @@ export const make = Effect.gen(function* () {
             operation: "runAction.merge",
             method: "PUT",
             path: `/projects/${encoded}/merge_request/${globalId}/merge`,
+            body: {},
           })
           .pipe(mapError("runAction"));
         return;

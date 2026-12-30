@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import type * as SchemaIssue from "effect/SchemaIssue";
 import * as Semaphore from "effect/Semaphore";
 
 import * as GongfengCredentials from "./GongfengCredentials.ts";
@@ -133,6 +134,35 @@ const GongfengUserRaw = Schema.Struct({
   avatar_url: Schema.optional(Schema.NullOr(Schema.String)),
 });
 const decodeUserRaw = Schema.decodeEffect(Schema.fromJsonString(GongfengUserRaw));
+const decodeJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+// Only report declared fields and array offsets. Record keys can contain private response data.
+function schemaIssuePath(issue: SchemaIssue.Issue): string {
+  let path = "$";
+  while (issue._tag === "Composite" || issue._tag === "AnyOf") {
+    const child: SchemaIssue.Issue | undefined = issue.issues[0];
+    if (!child) break;
+    if (child._tag !== "Pointer") {
+      issue = child;
+      continue;
+    }
+    const key = child.path[0];
+    if (issue.ast._tag === "Arrays" && typeof key === "number") {
+      path += `[${key}]`;
+    } else if (
+      issue.ast._tag === "Objects" &&
+      typeof key === "string" &&
+      issue.ast.propertySignatures.some((field) => field.name === key)
+    ) {
+      path += `.${key}`;
+    } else {
+      return `${path}.*`;
+    }
+    if (path.length >= 128) return path.slice(0, 128);
+    issue = child.issue;
+  }
+  return path;
+}
 
 const MergeRequestIdRaw = Schema.Struct({
   id: Schema.Number,
@@ -452,7 +482,13 @@ export const make = Effect.gen(function* () {
           }
         }
 
-        yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status });
+        const requestId = response.headers["x-request-id"] ?? response.headers["x-trace-id"];
+        yield* Effect.annotateCurrentSpan({
+          "http.response.status_code": response.status,
+          ...(requestId && /^[\w.:/-]{1,128}$/u.test(requestId)
+            ? { "gongfeng.request_id": requestId }
+            : {}),
+        });
         if (response.status >= 200 && response.status < 300) {
           return {
             status: response.status,
@@ -473,14 +509,41 @@ export const make = Effect.gen(function* () {
           status: response.status,
           reason: reasonForStatus(response.status),
           detail:
-            response.status === 401
-              ? "Tencent Gongfeng rejected the access token. Update it in Settings → Source control & issues."
-              : (problemDetail(response.text) ??
-                `Tencent Gongfeng answered HTTP ${response.status}.`),
+            response.status >= 500
+              ? [`HTTP ${response.status}`, problemDetail(response.text)]
+                  .filter(Boolean)
+                  .join(" · ")
+              : response.status === 401
+                ? "Tencent Gongfeng rejected the access token. Update it in Settings → Source control & issues."
+                : (problemDetail(response.text) ??
+                  `Tencent Gongfeng answered HTTP ${response.status}.`),
         });
       }),
     );
   }
+
+  const decodeResponse = <A, I>(
+    input: GongfengApiRequest,
+    response: GongfengApiResponse,
+    schema: Schema.Codec<A, I>,
+    detail: string,
+  ) =>
+    decodeJson(response.text).pipe(
+      Effect.tapError(() => Effect.annotateCurrentSpan("gongfeng.decode.failure", "json")),
+      Effect.flatMap((value) =>
+        Schema.decodeUnknownEffect(schema)(value).pipe(
+          Effect.tapError(({ issue }) =>
+            Effect.annotateCurrentSpan({
+              "gongfeng.decode.failure": "schema",
+              "gongfeng.decode.path": schemaIssuePath(issue),
+            }),
+          ),
+        ),
+      ),
+      Effect.mapError((cause) =>
+        fail(input, { status: response.status, reason: "failed", detail, cause }),
+      ),
+    );
 
   const json = <A, I>(
     input: GongfengApiRequest,
@@ -488,15 +551,11 @@ export const make = Effect.gen(function* () {
   ): Effect.Effect<A, GongfengApiError> =>
     requestImpl(input).pipe(
       Effect.flatMap((response) =>
-        Schema.decodeEffect(Schema.fromJsonString(schema))(response.text).pipe(
-          Effect.mapError((cause) =>
-            fail(input, {
-              status: response.status,
-              reason: "failed",
-              detail: "Tencent Gongfeng returned an unreadable JSON response.",
-              cause,
-            }),
-          ),
+        decodeResponse(
+          input,
+          response,
+          schema,
+          "Tencent Gongfeng returned an unreadable JSON response.",
         ),
       ),
     );
@@ -529,17 +588,11 @@ export const make = Effect.gen(function* () {
           page: currentPage,
         },
       });
-      const batch = yield* Schema.decodeEffect(Schema.fromJsonString(arraySchema))(
-        response.text,
-      ).pipe(
-        Effect.mapError((cause) =>
-          fail(input, {
-            status: response.status,
-            reason: "failed",
-            detail: "Tencent Gongfeng returned an unreadable paged list.",
-            cause,
-          }),
-        ),
+      const batch = yield* decodeResponse(
+        input,
+        response,
+        arraySchema,
+        "Tencent Gongfeng returned an unreadable paged list.",
       );
       items.push(...batch);
       totalPages = parseHeaderInt(response.headers["x-total-pages"]) ?? totalPages;
