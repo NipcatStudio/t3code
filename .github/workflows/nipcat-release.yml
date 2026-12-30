@@ -203,17 +203,24 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
+      # Use the workflow's selector even when rebuilding an older release ref.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          sparse-checkout: scripts/release
+          persist-credentials: false
+
+      - name: Select Xcode 26+ for Apple Speech
+        run: bash scripts/release/select-xcode.sh
+
       - name: Checkout repository (sparse, skipping .repos)
         shell: bash
         env:
           CHECKOUT_REF: ${{ needs.prepare.outputs.ref }}
-          GH_TOKEN: ${{ github.token }}
           GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
-          git init .
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git sparse-checkout init --no-cone
           git sparse-checkout set --no-cone '/*' '!/.repos/'
           git fetch --filter=blob:none --no-tags --depth=1 origin "$CHECKOUT_REF"
           git -c checkout.workers=0 checkout --detach FETCH_HEAD

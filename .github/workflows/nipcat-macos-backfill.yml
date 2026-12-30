@@ -114,6 +114,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release/nipcat-mac-race.mjs --check
 
+      - name: Select Xcode 26+ for Apple Speech
+        if: steps.ready.outputs.already_ready != 'true'
+        run: bash scripts/release/select-xcode.sh
+
       - name: Checkout verified tag commit (sparse, skipping .repos)
         if: steps.ready.outputs.already_ready != 'true'
         shell: bash

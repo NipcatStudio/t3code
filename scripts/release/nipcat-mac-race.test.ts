@@ -157,17 +157,42 @@ function makeTempAssets(tag: string, salt = "data", releaseDate = "2026-12-30T00
 }
 
 describe("nipcat-mac-race", () => {
-  it("pins the same macOS action for routing and cloud recovery without exposing builder secrets to recovery", () => {
-    const workflow = NodeFS.readFileSync(
-      new URL("../../.github/workflows/nipcat-macos-backfill.yml", import.meta.url),
+  const readJobs = Schema.decodeSync(
+    fromYaml(Schema.Struct({ jobs: Schema.Record(Schema.String, Schema.Unknown) })),
+  );
+  const readJob = Schema.decodeUnknownSync(
+    Schema.Struct({
+      "runs-on": Schema.String,
+      steps: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+    }),
+  );
+  const backfill = NodeFS.readFileSync(
+    new URL("../../.github/workflows/nipcat-macos-backfill.yml", import.meta.url),
+    "utf8",
+  );
+
+  it("selects Xcode 26+ before either hosted macOS build checks out the release ref", () => {
+    const release = NodeFS.readFileSync(
+      new URL("../../.github/workflows/nipcat-release.yml", import.meta.url),
       "utf8",
     );
-    const { jobs } = Schema.decodeSync(
-      fromYaml(Schema.Struct({ jobs: Schema.Record(Schema.String, Schema.Unknown) })),
-    )(workflow);
-    const readJob = Schema.decodeUnknownSync(
-      Schema.Struct({ steps: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)) }),
+    const cloud = readJob(readJobs(backfill).jobs["build-macos"]);
+    const direct = readJob(readJobs(release).jobs.build_mac);
+    const selector = "bash scripts/release/select-xcode.sh";
+    for (const job of [cloud, direct]) {
+      expect(job["runs-on"]).toBe("macos-15");
+      const select = job.steps.findIndex((step) => step.run === selector);
+      const checkout = job.steps.findIndex((step) => String(step.run).includes("git fetch"));
+      expect(select).toBeGreaterThan(0);
+      expect(select).toBeLessThan(checkout);
+    }
+    expect(cloud.steps.find((step) => step.run === selector)?.if).toBe(
+      "steps.ready.outputs.already_ready != 'true'",
     );
+  });
+
+  it("pins the same macOS action for routing and cloud recovery without exposing builder secrets to recovery", () => {
+    const { jobs } = readJobs(backfill);
     const route = readJob(jobs["verify-and-route"]).steps.find((step) => step.id === "route");
     const reconcile = readJob(jobs["reconcile-cloud"]).steps.at(-1);
     const action = "NipcatStudio/macos-build-action@0802da7e86be2b798422b87fb54b03893951db8e";
@@ -192,7 +217,7 @@ describe("nipcat-mac-race", () => {
       },
     });
     expect(JSON.stringify(jobs["reconcile-cloud"])).not.toMatch(/NIPCAT_MAC_BUILDER_(TOKEN|REPO)/);
-    expect(workflow).not.toContain("nipcat-mac-scheduler");
+    expect(backfill).not.toContain("nipcat-mac-scheduler");
   });
 
   it("cleans premature latest-mac.yml even when dmg+zip exist without blockmaps, uploads latest-mac.yml last, and finalizes SHA+notes", async () => {
