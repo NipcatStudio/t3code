@@ -1,0 +1,315 @@
+name: Nipcat macOS Backfill
+run-name: >-
+  Nipcat macOS Backfill ${{ inputs.tag }}${{ inputs.request_id && format(' #{0}', inputs.request_id) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
+      force_cloud:
+        type: boolean
+        default: false
+      request_id:
+        type: string
+        default: ""
+      cloud_attempt:
+        type: string
+        default: "1"
+      skip_private_dispatch:
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nipcat-macos-backfill-${{ inputs.tag }}-${{ inputs.cloud_attempt }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  verify-and-route:
+    if: github.repository == 'NipcatStudio/t3code' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+      commit_sha: ${{ steps.verify.outputs.commit_sha }}
+      version: ${{ steps.verify.outputs.version }}
+      route: ${{ steps.route.outputs.route }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          sparse-checkout: scripts/release
+          persist-credentials: false
+
+      - name: Check release assets and retry limit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUD_ATTEMPT: ${{ inputs.cloud_attempt }}
+        run: |
+          set -euo pipefail
+          [[ "$CLOUD_ATTEMPT" =~ ^[123]$ ]]
+          node scripts/release/nipcat-mac-race.mjs --preflight
+
+      - name: Resolve and verify release tag commit
+        id: verify
+        if: steps.check.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nipcat\.[0-9]+$ ]]
+          git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          commit_sha="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          echo "commit_sha=${commit_sha}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch private Mac Air or choose cloud
+        id: route
+        if: steps.check.outputs.skip != 'true'
+        env:
+          NIPCAT_MAC_BUILDER_REPO: ${{ secrets.NIPCAT_MAC_BUILDER_REPO }}
+          NIPCAT_MAC_BUILDER_TOKEN: ${{ secrets.NIPCAT_MAC_BUILDER_TOKEN }}
+          NIPCAT_MAC_BUILDER_LABELS: ${{ vars.NIPCAT_MAC_BUILDER_LABELS }}
+          SKIP_PRIVATE_DISPATCH: ${{ inputs.skip_private_dispatch }}
+          FORCE_CLOUD: ${{ inputs.force_cloud }}
+          COMMIT_SHA: ${{ steps.verify.outputs.commit_sha }}
+          REQUEST_ID: ${{ inputs.request_id || github.run_id }}
+        run: node scripts/release/nipcat-mac-runner-route.mjs --dispatch
+
+  watch-private:
+    needs: verify-and-route
+    if: needs.verify-and-route.outputs.skip != 'true' && needs.verify-and-route.outputs.route == 'private_runner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    outputs:
+      fallback_cloud: ${{ steps.watch.outputs.fallback_cloud }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          sparse-checkout: scripts/release
+          persist-credentials: false
+
+      - name: Watch private Mac Air run and auto-fallback on disconnect
+        id: watch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIPCAT_MAC_BUILDER_REPO: ${{ secrets.NIPCAT_MAC_BUILDER_REPO }}
+          NIPCAT_MAC_BUILDER_TOKEN: ${{ secrets.NIPCAT_MAC_BUILDER_TOKEN }}
+          COMMIT_SHA: ${{ needs.verify-and-route.outputs.commit_sha }}
+          REQUEST_ID: ${{ inputs.request_id || github.run_id }}
+        run: node scripts/release/nipcat-mac-race.mjs --watch-private
+
+  build-macos:
+    needs: [verify-and-route, watch-private]
+    if: >-
+      always() && !cancelled() &&
+      needs.verify-and-route.result == 'success' &&
+      needs.verify-and-route.outputs.skip != 'true' &&
+      (
+        needs.verify-and-route.outputs.route == 'cloud' ||
+        needs.verify-and-route.outputs.route == 'race' ||
+        (
+          needs.verify-and-route.outputs.route == 'private_runner' &&
+          (needs.watch-private.outputs.fallback_cloud == 'true' || needs.watch-private.result == 'failure')
+        )
+      )
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      already_ready: ${{ steps.ready.outputs.already_ready }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          sparse-checkout: scripts/release
+          persist-credentials: false
+
+      - name: Check public assets before packaging
+        id: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/nipcat-mac-race.mjs --check
+
+      - name: Checkout verified tag commit (sparse, skipping .repos)
+        if: steps.ready.outputs.already_ready != 'true'
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ needs.verify-and-route.outputs.commit_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git fetch --filter=blob:none --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git -c checkout.workers=0 checkout --detach --force FETCH_HEAD
+          [[ "$(git rev-parse HEAD)" == "$CHECKOUT_REF" ]]
+
+      - name: Load public T3 Connect env from .env.example
+        if: steps.ready.outputs.already_ready != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for key in \
+            T3CODE_CLERK_PUBLISHABLE_KEY \
+            T3CODE_CLERK_JWT_TEMPLATE \
+            T3CODE_CLERK_CLI_OAUTH_CLIENT_ID \
+            T3CODE_RELAY_URL; do
+            line="$(grep -E "^${key}=" .env.example | head -n 1 || true)"
+            if [[ -n "$line" ]]; then
+              echo "$line" >> "$GITHUB_ENV"
+            fi
+          done
+
+      - name: Setup Vite+ and workspace dependencies
+        if: steps.ready.outputs.already_ready != 'true'
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Setup Rust toolchain
+        if: steps.ready.outputs.already_ready != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Align package versions
+        if: steps.ready.outputs.already_ready != 'true'
+        shell: bash
+        run: node scripts/update-release-package-versions.ts "${{ needs.verify-and-route.outputs.version }}"
+
+      - name: Build resource monitor (macOS arm64)
+        if: steps.ready.outputs.already_ready != 'true'
+        shell: bash
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
+
+      - name: Build macOS arm64 DMG & ZIP installer artifacts (unsigned)
+        if: steps.ready.outputs.already_ready != 'true'
+        shell: bash
+        env:
+          T3CODE_DESKTOP_PLATFORM: mac
+          T3CODE_DESKTOP_TARGET: dmg
+          T3CODE_DESKTOP_ARCH: arm64
+          T3CODE_DESKTOP_VERSION: ${{ needs.verify-and-route.outputs.version }}
+          T3CODE_DESKTOP_UPDATE_REPOSITORY: NipcatStudio/t3code
+          T3CODE_DESKTOP_OUTPUT_DIR: release-out
+          T3CODE_DESKTOP_VERBOSE: "true"
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+        run: |
+          set -euo pipefail
+          vp run dist:desktop:artifact
+
+      - name: Collect installer files
+        if: steps.ready.outputs.already_ready != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-upload
+          find release-out -maxdepth 2 -type f \( -name "*.dmg" -o -name "*.zip" -o -name "*.blockmap" -o -name "latest*.yml" \) -exec cp {} release-upload/ \;
+          ls -la release-upload
+
+      - name: Upload macOS installer artifact
+        if: steps.ready.outputs.already_ready != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-mac-arm64-${{ env.TAG }}
+          path: release-upload/*
+          if-no-files-found: error
+
+  upload-macos:
+    needs: [verify-and-route, build-macos]
+    if: >-
+      always() && !cancelled() &&
+      needs.build-macos.result == 'success'
+    concurrency:
+      group: nipcat-release-publish-${{ inputs.tag }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          sparse-checkout: scripts/release
+          persist-credentials: false
+
+      - if: needs.build-macos.outputs.already_ready != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-mac-arm64-${{ env.TAG }}
+          path: release-assets
+
+      - name: Atomically upload missing macOS assets and refresh checksums
+        id: upload
+        if: needs.build-macos.outputs.already_ready != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/nipcat-mac-race.mjs --publish
+
+      - name: Finalize SHA256SUMS and release notes when build was skipped
+        if: needs.build-macos.outputs.already_ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/nipcat-mac-race.mjs --finalize-mac
+
+      - name: Cancel redundant private runs
+        if: needs.build-macos.outputs.already_ready != 'true' && steps.upload.outputs.published == 'true'
+        continue-on-error: true
+        env:
+          NIPCAT_MAC_BUILDER_REPO: ${{ secrets.NIPCAT_MAC_BUILDER_REPO }}
+          GH_TOKEN: ${{ secrets.NIPCAT_MAC_BUILDER_TOKEN }}
+        run: node scripts/release/nipcat-mac-race.mjs --cancel-private
+
+  reconcile-cloud:
+    needs: [verify-and-route, watch-private, build-macos, upload-macos]
+    if: >-
+      always() && needs.verify-and-route.outputs.skip != 'true' &&
+      (
+        needs.verify-and-route.outputs.route == 'cloud' ||
+        needs.verify-and-route.outputs.route == 'race' ||
+        (
+          needs.verify-and-route.outputs.route == 'private_runner' &&
+          (needs.watch-private.outputs.fallback_cloud == 'true' || needs.watch-private.result == 'failure')
+        )
+      ) &&
+      needs.build-macos.result == 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          sparse-checkout: scripts/release
+          persist-credentials: false
+
+      - name: Retry only unassigned cloud jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKIP: ${{ needs.verify-and-route.outputs.skip }}
+          ROUTE: ${{ needs.verify-and-route.outputs.route }}
+          BUILD_RESULT: ${{ needs.build-macos.result }}
+          CLOUD_ATTEMPT: ${{ inputs.cloud_attempt }}
+          REQUEST_ID: ${{ inputs.request_id || github.run_id }}
+          NIPCAT_MAC_BUILDER_REPO: ${{ secrets.NIPCAT_MAC_BUILDER_REPO }}
+          NIPCAT_MAC_BUILDER_TOKEN: ${{ secrets.NIPCAT_MAC_BUILDER_TOKEN }}
+        run: node scripts/release/nipcat-mac-race.mjs --reconcile

@@ -14,12 +14,23 @@ on:
         description: "Git ref to build (defaults to triggering ref)"
         required: false
         type: string
+      platforms:
+        description: "Platforms to build (default windows, macOS backfills automatically)"
+        required: false
+        default: windows
+        type: choice
+        options: [windows, all, macos]
       publish_from_run_id:
         description: "Optional existing workflow run ID to publish artifacts from without rebuilding"
         required: false
         type: string
+      dispatch_macos_backfill:
+        description: "Automatically dispatch macOS backfill after publishing Windows"
+        required: false
+        default: true
+        type: boolean
       force_cloud_macos:
-        description: "Force GitHub-hosted macos-15 instead of dispatching private Mac Air builder"
+        description: "Bypass private Mac Air builder and use GitHub-hosted macos-15"
         required: false
         default: false
         type: boolean
@@ -29,14 +40,16 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  actions: read
-  contents: write
+  contents: read
 
 jobs:
   prepare:
     name: Resolve Release Version
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
@@ -46,21 +59,36 @@ jobs:
         id: meta
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_REF: ${{ inputs.ref }}
+          INPUT_RUN_ID: ${{ inputs.publish_from_run_id }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/* ]]; then
             tag="${GITHUB_REF#refs/tags/}"
             version="${tag#v}"
-            ref="${GITHUB_SHA}"
+            raw_ref="${GITHUB_SHA}"
           else
             version="${INPUT_VERSION#v}"
             if [[ -z "$version" ]]; then
               version="0.1.18-nipcat.${GITHUB_RUN_NUMBER}"
             fi
             tag="v${version}"
-            ref="${INPUT_REF:-${GITHUB_SHA}}"
+            raw_ref="${INPUT_REF:-}"
+            if [[ -z "$INPUT_RUN_ID" && -z "$raw_ref" ]]; then
+              raw_ref="${GITHUB_SHA}"
+            fi
+          fi
+          if [[ -n "$raw_ref" ]]; then
+            encoded_ref="$(jq -rn --arg v "$raw_ref" '$v|@uri')"
+            ref="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${encoded_ref}" --jq .sha)"
+            if [[ ! "$ref" =~ ^[a-f0-9]{40}$ ]]; then
+              echo "::error::Resolved commit SHA is invalid: ${ref}"
+              exit 1
+            fi
+          else
+            ref=""
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -69,7 +97,7 @@ jobs:
   build_win:
     name: Build Windows x64 NSIS
     needs: [prepare]
-    if: inputs.publish_from_run_id == ''
+    if: inputs.publish_from_run_id == '' && (inputs.platforms || 'windows') != 'macos'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -87,6 +115,7 @@ jobs:
           git sparse-checkout set --no-cone '/*' '!/.repos/'
           git fetch --filter=blob:none --no-tags --depth=1 origin "$CHECKOUT_REF"
           git -c checkout.workers=0 checkout --detach FETCH_HEAD
+          [[ "$(git rev-parse HEAD)" == "$CHECKOUT_REF" ]]
 
       - name: Load public T3 Connect env from .env.example
         shell: bash
@@ -157,6 +186,7 @@ jobs:
           set -euo pipefail
           mkdir -p release-upload
           find release-out -maxdepth 2 -type f \( -name "*.exe" -o -name "*.blockmap" -o -name "latest*.yml" \) -exec cp {} release-upload/ \;
+          git rev-parse HEAD > release-upload/BUILD_COMMIT_SHA.win
           ls -la release-upload
 
       - name: Upload Windows installer artifact
@@ -166,46 +196,10 @@ jobs:
           path: release-upload/*
           if-no-files-found: error
 
-  dispatch_mac_private:
-    name: Dispatch Private Mac Air Builder
-    needs: [prepare]
-    if: inputs.publish_from_run_id == '' && inputs.force_cloud_macos != true
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      dispatched: ${{ steps.dispatch.outputs.dispatched }}
-    steps:
-      - name: Dispatch t3code-macos-backfill to private builder repo
-        id: dispatch
-        shell: bash
-        env:
-          BUILDER_REPO: ${{ secrets.NIPCAT_MAC_BUILDER_REPO }}
-          BUILDER_TOKEN: ${{ secrets.NIPCAT_MAC_BUILDER_TOKEN }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          COMMIT_SHA: ${{ needs.prepare.outputs.ref }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$BUILDER_TOKEN" ]]; then
-            echo "NIPCAT_MAC_BUILDER_TOKEN not configured; falling back to GitHub-hosted macOS runner."
-            echo "dispatched=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          target_repo="${BUILDER_REPO:-NipcatStudio/orca-mac-runner}"
-          GH_TOKEN="$BUILDER_TOKEN" gh api \
-            -X POST "repos/${target_repo}/dispatches" \
-            -f event_type="t3code-macos-backfill" \
-            -f "client_payload[source_repo]=${GITHUB_REPOSITORY}" \
-            -f "client_payload[tag]=${TAG}" \
-            -f "client_payload[version]=${VERSION}" \
-            -f "client_payload[commit_sha]=${COMMIT_SHA}"
-          echo "Dispatched t3code-macos-backfill for ${TAG} (${COMMIT_SHA}) to ${target_repo}."
-          echo "dispatched=true" >> "$GITHUB_OUTPUT"
-
   build_mac:
     name: Build macOS arm64 DMG
-    needs: [prepare, dispatch_mac_private]
-    if: inputs.publish_from_run_id == '' && (inputs.force_cloud_macos == true || needs.dispatch_mac_private.outputs.dispatched != 'true')
+    needs: [prepare]
+    if: inputs.publish_from_run_id == '' && (inputs.platforms == 'all' || inputs.platforms == 'macos')
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -223,6 +217,7 @@ jobs:
           git sparse-checkout set --no-cone '/*' '!/.repos/'
           git fetch --filter=blob:none --no-tags --depth=1 origin "$CHECKOUT_REF"
           git -c checkout.workers=0 checkout --detach FETCH_HEAD
+          [[ "$(git rev-parse HEAD)" == "$CHECKOUT_REF" ]]
 
       - name: Load public T3 Connect env from .env.example
         shell: bash
@@ -262,6 +257,7 @@ jobs:
           T3CODE_DESKTOP_TARGET: dmg
           T3CODE_DESKTOP_ARCH: arm64
           T3CODE_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+          T3CODE_DESKTOP_UPDATE_REPOSITORY: NipcatStudio/t3code
           T3CODE_DESKTOP_OUTPUT_DIR: release-out
           T3CODE_DESKTOP_VERBOSE: "true"
           T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
@@ -275,6 +271,7 @@ jobs:
           set -euo pipefail
           mkdir -p release-upload
           find release-out -maxdepth 2 -type f \( -name "*.dmg" -o -name "*.zip" -o -name "*.blockmap" -o -name "latest*.yml" \) -exec cp {} release-upload/ \;
+          git rev-parse HEAD > release-upload/BUILD_COMMIT_SHA.mac
           ls -la release-upload
 
       - name: Upload macOS installer artifact
@@ -286,29 +283,57 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [prepare, dispatch_mac_private, build_win, build_mac]
-    if: always() && needs.prepare.result == 'success' && (inputs.publish_from_run_id != '' || needs.build_win.result == 'success' || needs.build_mac.result == 'success')
+    needs: [prepare, build_win, build_mac]
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.result == 'success' &&
+      (
+        inputs.publish_from_run_id != '' ||
+        (
+          (inputs.platforms || 'windows') == 'windows' &&
+          needs.build_win.result == 'success'
+        ) ||
+        (
+          inputs.platforms == 'macos' &&
+          needs.build_mac.result == 'success'
+        ) ||
+        (
+          inputs.platforms == 'all' &&
+          needs.build_win.result == 'success' &&
+          (needs.build_mac.result == 'success' || inputs.dispatch_macos_backfill != false)
+        )
+      )
+    concurrency:
+      group: nipcat-release-publish-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          sparse-checkout: scripts/release
+          persist-credentials: false
+
       - name: Download artifacts from existing run
         if: inputs.publish_from_run_id != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_RUN_ID: ${{ inputs.publish_from_run_id }}
+          REQUESTED_PLATFORMS: ${{ inputs.platforms || 'windows' }}
         run: |
           set -euo pipefail
           mkdir -p dist-release
-          if gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n desktop-win-x64 -D dist-release; then
-            echo "WIN_STATUS=ready" >> "$GITHUB_ENV"
-          else
-            echo "WIN_STATUS=pending" >> "$GITHUB_ENV"
+          if [[ "$REQUESTED_PLATFORMS" != "macos" ]]; then
+            gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n desktop-win-x64 -D dist-release || true
           fi
-          if gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n desktop-mac-arm64 -D dist-release; then
-            echo "MAC_STATUS=ready" >> "$GITHUB_ENV"
-          else
-            echo "MAC_STATUS=pending (GitHub hosted macOS arm64 queue capacity)" >> "$GITHUB_ENV"
+          if [[ "$REQUESTED_PLATFORMS" == "all" || "$REQUESTED_PLATFORMS" == "macos" ]]; then
+            gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n desktop-mac-arm64 -D dist-release || true
           fi
 
       - name: Download Windows artifact
@@ -325,49 +350,257 @@ jobs:
           name: desktop-mac-arm64
           path: dist-release
 
-      - name: Generate SHA256SUMS
+      - name: Inspect downloaded artifacts
+        id: check_files
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          PREPARE_SHA: ${{ needs.prepare.outputs.ref }}
+          SOURCE_RUN_ID: ${{ inputs.publish_from_run_id }}
+          EXPLICIT_INPUT_REF: ${{ inputs.ref }}
+          REQUESTED_PLATFORMS: ${{ inputs.platforms || 'windows' }}
+          ALLOW_MAC_BACKFILL: ${{ github.event_name == 'push' || inputs.dispatch_macos_backfill != false }}
         run: |
           set -euo pipefail
-          cd dist-release
-          shopt -s nullglob
-          files=(*)
-          if [[ ${#files[@]} -eq 0 ]]; then
-            echo "::error::No release artifacts downloaded."
+          win_files=(
+            "T3-Code-${RELEASE_VERSION}-x64.exe"
+            "T3-Code-${RELEASE_VERSION}-x64.exe.blockmap"
+            "latest.yml"
+          )
+          mac_files=(
+            "T3-Code-${RELEASE_VERSION}-arm64.dmg"
+            "T3-Code-${RELEASE_VERSION}-arm64.zip"
+            "T3-Code-${RELEASE_VERSION}-arm64.dmg.blockmap"
+            "T3-Code-${RELEASE_VERSION}-arm64.zip.blockmap"
+            "latest-mac.yml"
+          )
+          has_win=false
+          has_mac=false
+          for f in "${win_files[@]}"; do
+            if [[ -f "dist-release/${f}" ]]; then has_win=true; fi
+          done
+          if [[ "$has_win" == "true" ]]; then
+            for f in "${win_files[@]}"; do
+              if [[ ! -s "dist-release/${f}" ]]; then
+                echo "::error::Incomplete Windows artifact set: missing or empty ${f}"
+                exit 1
+              fi
+            done
+          fi
+          for f in "${mac_files[@]}"; do
+            if [[ -f "dist-release/${f}" ]]; then has_mac=true; fi
+          done
+          if [[ "$has_mac" == "true" ]]; then
+            for f in "${mac_files[@]}"; do
+              if [[ ! -s "dist-release/${f}" ]]; then
+                echo "::error::Incomplete macOS artifact set: missing or empty ${f}"
+                exit 1
+              fi
+            done
+          fi
+          if [[ "$REQUESTED_PLATFORMS" != "macos" && "$has_win" != "true" ]]; then
+            echo "::error::Missing required Windows artifact set for platforms=${REQUESTED_PLATFORMS}."
             exit 1
           fi
-          sha256sum "${files[@]}" > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          if [[ "$REQUESTED_PLATFORMS" == "macos" && "$has_mac" != "true" ]]; then
+            echo "::error::Missing required macOS artifact set for platforms=macos."
+            exit 1
+          fi
+          if [[ "$REQUESTED_PLATFORMS" == "all" && "$has_mac" != "true" ]]; then
+            if [[ "$ALLOW_MAC_BACKFILL" == "true" ]]; then
+              echo "::warning::macOS build artifacts missing for platforms=all; degrading to Windows release + automatic macOS backfill."
+            else
+              echo "::error::Missing required macOS artifact set for platforms=all with dispatch_macos_backfill=false."
+              exit 1
+            fi
+          fi
 
-      - name: Create or update GitHub Release
+          win_sha=""
+          mac_sha=""
+          if [[ "$has_win" == "true" && -f "dist-release/BUILD_COMMIT_SHA.win" ]]; then
+            win_sha="$(tr -d '[:space:]' < dist-release/BUILD_COMMIT_SHA.win)"
+            if [[ ! "$win_sha" =~ ^[a-f0-9]{40}$ ]]; then
+              echo "::error::Invalid BUILD_COMMIT_SHA.win: ${win_sha}"
+              exit 1
+            fi
+          fi
+          if [[ "$has_mac" == "true" && -f "dist-release/BUILD_COMMIT_SHA.mac" ]]; then
+            mac_sha="$(tr -d '[:space:]' < dist-release/BUILD_COMMIT_SHA.mac)"
+            if [[ ! "$mac_sha" =~ ^[a-f0-9]{40}$ ]]; then
+              echo "::error::Invalid BUILD_COMMIT_SHA.mac: ${mac_sha}"
+              exit 1
+            fi
+          fi
+          rm -f dist-release/BUILD_COMMIT_SHA.*
+          if [[ -z "$SOURCE_RUN_ID" ]]; then
+            if [[ "$has_win" == "true" && -z "$win_sha" ]]; then
+              echo "::error::Missing BUILD_COMMIT_SHA.win from freshly built Windows artifacts."
+              exit 1
+            fi
+            if [[ "$has_mac" == "true" && -z "$mac_sha" ]]; then
+              echo "::error::Missing BUILD_COMMIT_SHA.mac from freshly built macOS artifacts."
+              exit 1
+            fi
+          else
+            if [[ "$has_win" == "true" && "$has_mac" == "true" && ( -n "$win_sha" || -n "$mac_sha" ) && ( -z "$win_sha" || -z "$mac_sha" ) ]]; then
+              echo "::error::Inconsistent BUILD_COMMIT_SHA metadata across dual-platform artifacts."
+              exit 1
+            fi
+            if [[ "$has_win" == "true" && -z "$win_sha" && -z "$PREPARE_SHA" ]]; then
+              echo "::error::Run ${SOURCE_RUN_ID} Windows artifacts lack BUILD_COMMIT_SHA.win; specify inputs.ref explicitly."
+              exit 1
+            fi
+            if [[ "$has_mac" == "true" && -z "$mac_sha" && -z "$PREPARE_SHA" ]]; then
+              echo "::error::Run ${SOURCE_RUN_ID} macOS artifacts lack BUILD_COMMIT_SHA.mac; specify inputs.ref explicitly."
+              exit 1
+            fi
+          fi
+          if [[ -n "$win_sha" && -n "$mac_sha" && "$win_sha" != "$mac_sha" ]]; then
+            echo "::error::Windows (${win_sha}) and macOS (${mac_sha}) artifacts come from different commits."
+            exit 1
+          fi
+          artifact_sha="${win_sha:-$mac_sha}"
+          if [[ -n "$artifact_sha" && -n "$PREPARE_SHA" && "$artifact_sha" != "$PREPARE_SHA" ]]; then
+            echo "::error::Artifact commit ${artifact_sha} does not match expected commit ${PREPARE_SHA}."
+            exit 1
+          fi
+          release_sha="${artifact_sha:-$PREPARE_SHA}"
+          if [[ ! "$release_sha" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::Resolved release commit SHA is invalid: ${release_sha}"
+            exit 1
+          fi
+          echo "has_win=${has_win}" >> "$GITHUB_OUTPUT"
+          echo "has_mac=${has_mac}" >> "$GITHUB_OUTPUT"
+          echo "release_sha=${release_sha}" >> "$GITHUB_OUTPUT"
+          ls -la dist-release
+
+      - name: Ensure published Release exists, upload assets, and finalize checksums/notes
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          WIN_RESULT: ${{ needs.build_win.result }}
-          MAC_RESULT: ${{ needs.build_mac.result }}
-          MAC_DISPATCHED: ${{ needs.dispatch_mac_private.outputs.dispatched }}
+          RELEASE_SHA: ${{ steps.check_files.outputs.release_sha }}
+          HAS_WIN: ${{ steps.check_files.outputs.has_win }}
+          HAS_MAC: ${{ steps.check_files.outputs.has_mac }}
         run: |
           set -euo pipefail
+          ls_rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null || ls_rc=$?
+          if [[ "$ls_rc" -eq 0 ]]; then
+            git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            tag_sha="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+            if [[ "$tag_sha" != "$RELEASE_SHA" ]]; then
+              echo "::error::Existing tag ${TAG} points to ${tag_sha}, which does not match build commit ${RELEASE_SHA}."
+              exit 1
+            fi
+          elif [[ "$ls_rc" -ne 2 ]]; then
+            echo "::error::Failed to query remote tag ${TAG} (git ls-remote exit ${ls_rc})."
+            exit 1
+          fi
           extra_flags=()
           if [[ "$RELEASE_VERSION" =~ -(nightly|preview|rc)($|[.-]) ]]; then
             extra_flags+=(--prerelease)
           fi
-          win_line="${WIN_STATUS:-$WIN_RESULT}"
-          if [[ "${MAC_DISPATCHED:-}" == "true" ]]; then
-            mac_line="dispatched to private Mac Air builder (backfilling to this release)"
-          else
-            mac_line="${MAC_STATUS:-$MAC_RESULT}"
-          fi
           base_ver="${RELEASE_VERSION%%-*}"
-          notes="$(printf 'T3 Code %s — upstream T3 Code v%s with native Tencent Gongfeng (API v3) forge provider, single-project linked-worktree guardrail & --worktree-path CLI support, tracked-folder PR routing, cross-machine zero-CORS Review Kit auto-reveal, native Hand off to OrcaBot, and session-bound local OrcaBot memory/ledger sync.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG/ZIP: %s\n' "$RELEASE_VERSION" "$base_ver" "$win_line" "$mac_line")"
-          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist-release/* -R "$GITHUB_REPOSITORY" --clobber
+          short_sha="${RELEASE_SHA:0:8}"
+          notes_file="$(mktemp)"
+          cat > "$notes_file" <<EOF
+          基于 T3 Code v${base_ver}，包含 [${short_sha}](https://github.com/${GITHUB_REPOSITORY}/commit/${RELEASE_SHA})。
+
+          ### 本次更新
+          - 内置腾讯工蜂（API v3）forge provider、单项目 linked-worktree 护栏与 \`--worktree-path\` CLI 支持、跨机 Review Kit 自动揭示。
+          - 支持本机 OrcaBot 会话/项目级绑定、轻量 \`t3-digest\` 静默里程碑同步、移交与摘要共享互斥及可拆卸兜底巡检。
+
+          ### 下载
+          <!-- nipcat-downloads:start -->
+          - **Windows x64**：待补跑
+          - **macOS (Apple Silicon)**：构建补齐中（DMG 与 ZIP 稍后自动回填）。
+          <!-- nipcat-downloads:end -->
+          - SHA256SUMS.txt 会在双平台产物就绪后自动刷新完整校验值。
+          EOF
+          sed -i 's/^          //' "$notes_file"
+
+          # Create/un-draft the release WITHOUT attachments first so an interrupted upload never poisons it as draft.
+          release_exists=false
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            release_exists=true
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false
           else
-            gh release create "$RELEASE_TAG" dist-release/* \
+            gh release create "$TAG" \
               -R "$GITHUB_REPOSITORY" \
+              --target "$RELEASE_SHA" \
               --title "T3 Code ${RELEASE_VERSION}" \
-              --notes "$notes" \
+              --notes-file "$notes_file" \
               "${extra_flags[@]}"
           fi
+          rm -f "$notes_file"
+
+          # Remove existing updater manifests before replacing binaries on re-runs so clients never see mismatched metadata.
+          if [[ "$release_exists" == "true" ]]; then
+            existing_assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            if [[ "$HAS_WIN" == "true" ]] && grep -Fxq "latest.yml" <<< "$existing_assets"; then
+              gh release delete-asset "$TAG" "latest.yml" -R "$GITHUB_REPOSITORY" --yes
+            fi
+            if [[ "$HAS_MAC" == "true" ]] && grep -Fxq "latest-mac.yml" <<< "$existing_assets"; then
+              gh release delete-asset "$TAG" "latest-mac.yml" -R "$GITHUB_REPOSITORY" --yes
+            fi
+          fi
+
+          if [[ "$HAS_MAC" == "true" ]]; then
+            node scripts/release/nipcat-mac-race.mjs --stamp-mac-manifest dist-release
+          fi
+
+          # Upload binaries and blockmaps BEFORE latest*.yml updater manifests.
+          shopt -s nullglob
+          binaries=()
+          manifests=()
+          for file in dist-release/*; do
+            name="${file##*/}"
+            case "$name" in
+              latest.yml|latest-mac.yml)
+                manifests+=("$file")
+                ;;
+              *.exe|*.dmg|*.zip|*.blockmap)
+                binaries+=("$file")
+                ;;
+              *)
+                echo "::error::Unexpected release artifact file: ${name}"
+                exit 1
+                ;;
+            esac
+          done
+          if [[ ${#binaries[@]} -gt 0 ]]; then
+            gh release upload "$TAG" "${binaries[@]}" -R "$GITHUB_REPOSITORY" --clobber
+          fi
+          if [[ ${#manifests[@]} -gt 0 ]]; then
+            gh release upload "$TAG" "${manifests[@]}" -R "$GITHUB_REPOSITORY" --clobber
+          fi
+
+          # Always recompute SHA256SUMS.txt and download markers from all remote assets.
+          node scripts/release/nipcat-mac-race.mjs --finalize
+
+      - name: Queue independent macOS backfill
+        if: >-
+          steps.check_files.outputs.has_win == 'true' &&
+          steps.check_files.outputs.has_mac != 'true' &&
+          (github.event_name == 'push' || inputs.dispatch_macos_backfill != false)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          FORCE_CLOUD: ${{ inputs.force_cloud_macos || false }}
+          REQUEST_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh workflow run nipcat-macos-backfill.yml -R "$GITHUB_REPOSITORY" --ref main \
+              -f tag="$TAG" \
+              -f force_cloud="$FORCE_CLOUD" \
+              -f request_id="$REQUEST_ID"; then
+              exit 0
+            fi
+            if [[ "$attempt" != 3 ]]; then sleep 5; fi
+          done
+          echo "::warning::Failed to queue macOS backfill for ${TAG} after three attempts."
+          printf 'macOS 补传派发失败，请手动运行 `gh workflow run nipcat-macos-backfill.yml -R %s --ref main -f tag=%s -f force_cloud=%s`\n' "$GITHUB_REPOSITORY" "$TAG" "$FORCE_CLOUD" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
