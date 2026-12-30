@@ -3,6 +3,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { fromYaml } from "@t3tools/shared/schemaYaml";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -155,6 +157,44 @@ function makeTempAssets(tag: string, salt = "data", releaseDate = "2026-12-30T00
 }
 
 describe("nipcat-mac-race", () => {
+  it("pins the same macOS action for routing and cloud recovery without exposing builder secrets to recovery", () => {
+    const workflow = NodeFS.readFileSync(
+      new URL("../../.github/workflows/nipcat-macos-backfill.yml", import.meta.url),
+      "utf8",
+    );
+    const { jobs } = Schema.decodeSync(
+      fromYaml(Schema.Struct({ jobs: Schema.Record(Schema.String, Schema.Unknown) })),
+    )(workflow);
+    const readJob = Schema.decodeUnknownSync(
+      Schema.Struct({ steps: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)) }),
+    );
+    const route = readJob(jobs["verify-and-route"]).steps.find((step) => step.id === "route");
+    const reconcile = readJob(jobs["reconcile-cloud"]).steps.at(-1);
+    const action = "NipcatStudio/macos-build-action@0802da7e86be2b798422b87fb54b03893951db8e";
+
+    expect(route).toMatchObject({
+      uses: action,
+      with: {
+        commit: "${{ steps.verify.outputs.commit_sha }}",
+        cloud_only: "${{ inputs.force_cloud || inputs.skip_private_dispatch }}",
+        check_script: "scripts/release/nipcat-mac-race.mjs",
+        dispatch_event: "t3code-macos-backfill",
+        private_workflow: "build-t3code-macos.yml",
+        private_title_prefix: "Private T3 Code macOS Build",
+      },
+    });
+    expect(reconcile).toMatchObject({
+      uses: action,
+      with: {
+        mode: "reconcile",
+        attempt: "${{ inputs.cloud_attempt }}",
+        check_script: "scripts/release/nipcat-mac-race.mjs",
+      },
+    });
+    expect(JSON.stringify(jobs["reconcile-cloud"])).not.toMatch(/NIPCAT_MAC_BUILDER_(TOKEN|REPO)/);
+    expect(workflow).not.toContain("nipcat-mac-scheduler");
+  });
+
   it("cleans premature latest-mac.yml even when dmg+zip exist without blockmaps, uploads latest-mac.yml last, and finalizes SHA+notes", async () => {
     const { names, dir, localDigests } = makeTempAssets(TAG);
     try {
