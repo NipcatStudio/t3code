@@ -1,10 +1,17 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { expect, it } from "@effect/vitest";
 
-import { resolveLocalOrcaBotBinding } from "./OrcaBotBinding.ts";
+import {
+  normalizeBindingPath,
+  resolveLocalOrcaBotBinding,
+  runOrcaHandoffBridge,
+} from "./OrcaBotBinding.ts";
 
 it.live(
   "resolves project defaults, git worktree inheritance, thread overrides, and rejects remote refs",
@@ -105,7 +112,75 @@ it.live(
         bindingsPath,
       });
       expect(remoteFallback.binding?.botId).toBe("local-whale");
+
+      const wtNested = path.join(wt, "apps", "server");
+      yield* fs.makeDirectory(wtNested, { recursive: true });
+      const bySubdir = yield* resolveLocalOrcaBotBinding({
+        threadId: "t-new",
+        projectId: "other-proj",
+        workspaceRoot: wtNested,
+        bindingsPath,
+      });
+      expect(bySubdir.effectiveMode).toBe("bound");
+      expect(bySubdir.binding?.botName).toBe("哦鲸鲸");
+
+      const relWt = path.join(dir, "wt-rel");
+      const relWtGitDir = path.join(repo, ".git", "worktrees", "wt-rel");
+      yield* fs.makeDirectory(relWtGitDir, { recursive: true });
+      yield* fs.makeDirectory(relWt, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(relWt, ".git"),
+        `gitdir: ${path.relative(relWt, relWtGitDir)}\n`,
+      );
+      yield* fs.writeFileString(path.join(relWtGitDir, "commondir"), "../..\n");
+      const byRelWorktree = yield* resolveLocalOrcaBotBinding({
+        threadId: "t-new",
+        projectId: "other-proj",
+        workspaceRoot: relWt,
+        bindingsPath,
+      });
+      expect(byRelWorktree.effectiveMode).toBe("bound");
+      expect(byRelWorktree.binding?.botName).toBe("哦鲸鲸");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("normalizes binding paths per platform without rewriting POSIX separators", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    expect(normalizeBindingPath(path, "/work/Repo///", false)).toBe(
+      path.resolve("/work/Repo").replace(/\/+$/, ""),
+    );
+    expect(normalizeBindingPath(path, "Z:/Work/Repo///", true)).toContain("\\work\\repo");
+    expect(normalizeBindingPath(path, "Z:/Work/Repo///", true)).not.toContain("/");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("captures exitCode, stderr, and parsed JSON in runOrcaHandoffBridge", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const platform = yield* HostProcess.Platform;
+    const script = yield* fs.makeTempFileScoped({ suffix: ".py" });
+    yield* fs.writeFileString(
+      script,
+      `import sys, json
+print(json.dumps({"ok": False, "error": "boom"}), flush=True)
+print("stderr-detail", file=sys.stderr, flush=True)
+sys.exit(2)
+`,
+    );
+    const exec = yield* runOrcaHandoffBridge({ fs, path, spawner, platform }, "binding-get", {
+      threadId: "t-1",
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(ConfigProvider.fromUnknown({ T3_ORCA_HANDOFF_SCRIPT: script })),
+      ),
+    );
+    expect(exec.exitCode).toBe(2);
+    expect(exec.stderr).toBe("stderr-detail");
+    expect(exec.data).toEqual({ ok: false, error: "boom" });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("returns unbound when FileSystem service is absent", () =>

@@ -109,6 +109,55 @@ sys.exit(1)
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("rejects nonzero or ok:false outcomes for binding-get and binding-set", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const script = yield* fs.makeTempFileScoped({ suffix: ".py" });
+    yield* fs.writeFileString(
+      script,
+      `import sys, json
+cmd = sys.argv[1]
+if cmd == "binding-get":
+    print(json.dumps({"ok": False, "error": "bridge_denied"}))
+    sys.exit(1)
+print(json.dumps({"ok": True}))
+sys.exit(3)
+`,
+    );
+    const bridge = yield* makeBridge.pipe(
+      Effect.provide(
+        ConfigProvider.layer(ConfigProvider.fromUnknown({ T3_ORCA_HANDOFF_SCRIPT: script })),
+      ),
+    );
+    const getErr = yield* bridge.call("binding-get", { threadId: "t" }).pipe(Effect.flip);
+    expect(getErr.message).toBe("bridge_denied");
+    const setErr = yield* bridge.call("binding-set", { threadId: "t" }).pipe(Effect.flip);
+    expect(setErr.message).toContain("exit 3");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("prefers failureCode over stderr when error field is absent", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const script = yield* fs.makeTempFileScoped({ suffix: ".py" });
+    yield* fs.writeFileString(
+      script,
+      `import sys, json
+print(json.dumps({"ok": False, "failureCode": "already_handed_off"}))
+print("noisy stderr", file=sys.stderr)
+sys.exit(1)
+`,
+    );
+    const bridge = yield* makeBridge.pipe(
+      Effect.provide(
+        ConfigProvider.layer(ConfigProvider.fromUnknown({ T3_ORCA_HANDOFF_SCRIPT: script })),
+      ),
+    );
+    const err = yield* bridge.call("binding-get", { threadId: "t" }).pipe(Effect.flip);
+    expect(err.message).toBe("already_handed_off");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it("requires an explicit replay with the original bot, lane and note", () => {
   const pending: HandoffRecordV1 = {
     ...row,

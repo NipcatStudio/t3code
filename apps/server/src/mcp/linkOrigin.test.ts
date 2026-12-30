@@ -462,6 +462,20 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
         "capability_denied",
       );
 
+      // Nor project-level OrcaBot default bindings, even on the link's own thread.
+      for (const flag of [{ setProjectDefault: true }, { clearProjectDefault: true }] as const) {
+        assert.equal(
+          failureCode(
+            yield* call(laptop, "t3_orcabot_sync", {
+              threadId: ownLaunch,
+              action: "inherit",
+              ...flag,
+            }),
+          ),
+          "capability_denied",
+        );
+      }
+
       // Reads are not fenced.
       const read = yield* call(laptop, "t3_thread_read", { threadId: users });
       assert.equal(read.isError, false);

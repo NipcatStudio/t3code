@@ -20,7 +20,12 @@ import * as Schema from "effect/Schema";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 
-import { callOrcaHandoffBridgeOptional } from "../../../orcaHandoff/OrcaBotBinding.ts";
+import {
+  OrcaHandoffDigestService,
+  callOrcaHandoffBridgeStrictOptional,
+} from "../../../orcaHandoff/OrcaBotBinding.ts";
+import { contextFacts } from "../../../orcaHandoff/OrcaHandoffSnapshot.ts";
+import { assertFullAccessNamingLink, assertNotLinked } from "../../linkOrigin.ts";
 import { ProjectService } from "../../../project/ProjectService.ts";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -552,9 +557,33 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         new OrchestratorMcpFailure({ code: "orchestration_error", message });
 
       if (input.action === "sync") {
-        const { projection } = yield* readThread(input.threadId, ["messages"], {
-          messageRoles: ["user", "assistant"],
-        });
+        const digestOpt = yield* Effect.serviceOption(OrcaHandoffDigestService);
+        if (Option.isSome(digestOpt)) {
+          const { projection } = yield* readThread(input.threadId);
+          const res = yield* digestOpt.value
+            .digest({
+              threadId: projection.thread.id,
+              kind: input.kind ?? "milestone",
+              ...(input.title ? { title: input.title } : {}),
+              ...(input.summary ? { summary: input.summary } : {}),
+              ...(input.artifacts ? { artifacts: input.artifacts } : {}),
+              ...(input.linearIssues ? { linearIssues: input.linearIssues } : {}),
+              ...(input.bot ? { bot: input.bot } : {}),
+              ...(input.lane ? { lane: input.lane } : {}),
+            })
+            .pipe(Effect.mapError(mapBridgeErr));
+          if (!res.ok) {
+            return yield* mapBridgeErr(
+              res.error ?? res.failureCode ?? `OrcaBot sync failed (${res.action}).`,
+            );
+          }
+          return res as Record<string, unknown>;
+        }
+        const { projection } = yield* readThread(
+          input.threadId,
+          ["messages", "runs", "turnItems", "plans"],
+          { messageRoles: ["user", "assistant"] },
+        );
         const thread = projection.thread;
         const projectsOpt = yield* Effect.serviceOption(ProjectService);
         const project = Option.isSome(projectsOpt)
@@ -565,17 +594,15 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             )
           : undefined;
         const workspaceRoot = thread.worktreePath ?? project?.workspaceRoot ?? "";
-        const messages = projection.messages
-          .filter((m) => m.role === "user" || m.role === "assistant")
-          .slice(-12)
-          .map((m) => ({ id: m.id, role: m.role, text: m.text, runId: m.runId }));
-        return yield* callOrcaHandoffBridgeOptional("submit-digest", {
+        const messages = contextFacts(projection).messages;
+        const latestRunId = projection.runs.at(-1)?.id ?? messages.at(-1)?.runId ?? null;
+        return yield* callOrcaHandoffBridgeStrictOptional("submit-digest", {
           thread: {
             threadId: thread.id,
             projectId: thread.projectId,
             title: thread.title,
             worktreePath: thread.worktreePath,
-            itemCount: projection.messages.length,
+            latestRunId,
             updatedAt: DateTime.formatIso(thread.updatedAt),
           },
           workspacePath: workspaceRoot,
@@ -597,6 +624,22 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         }).pipe(Effect.mapError(mapBridgeErr));
       }
 
+      const caller = yield* readCaller();
+      if (input.setProjectDefault === true || input.clearProjectDefault === true) {
+        const what = "change a project's default OrcaBot binding";
+        yield* assertNotLinked(caller, what);
+        yield* assertFullAccessNamingLink(
+          caller,
+          `Changing a project's default OrcaBot binding needs a live full-access/default calling thread or a full-access client.`,
+          what,
+        );
+      }
+      if (input.setProjectDefault === true && input.clearProjectDefault === true) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Cannot pass both setProjectDefault and clearProjectDefault.",
+        });
+      }
       const { projection } = yield* readThread(input.threadId);
       const thread = projection.thread;
       const projectsOpt = yield* Effect.serviceOption(ProjectService);
@@ -610,7 +653,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const workspaceRoot = thread.worktreePath ?? project?.workspaceRoot ?? "";
 
       if (input.action === "status") {
-        return yield* callOrcaHandoffBridgeOptional("binding-get", {
+        return yield* callOrcaHandoffBridgeStrictOptional("binding-get", {
           threadId: thread.id,
           projectId: thread.projectId,
           workspaceRoot,
@@ -619,7 +662,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }
       const mode =
         input.action === "bind" ? "bound" : input.action === "disable" ? "disabled" : "inherit";
-      return yield* callOrcaHandoffBridgeOptional("binding-set", {
+      return yield* callOrcaHandoffBridgeStrictOptional("binding-set", {
         threadId: thread.id,
         projectId: thread.projectId,
         workspaceRoot,
@@ -627,6 +670,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         ...(input.bot ? { bot: input.bot } : {}),
         ...(input.lane ? { lane: input.lane } : {}),
         ...(input.setProjectDefault ? { setProjectDefault: true } : {}),
+        ...(input.clearProjectDefault ? { clearProjectDefault: true } : {}),
       }).pipe(Effect.mapError(mapBridgeErr));
     }),
   ),

@@ -98,6 +98,7 @@ describe("buildRuntimeInstructions", () => {
 
     const bound = buildRuntimeInstructions({
       harness: "Antigravity",
+      hasT3Mcp: true,
       runtimePolicy: {
         ...base,
         orcabotBinding: {
@@ -111,7 +112,39 @@ describe("buildRuntimeInstructions", () => {
     });
     assert.include(bound, "\n\n<orcabot_binding>\n");
     assert.include(bound, "t3_orcabot_sync");
+    assert.include(bound, "ok: true");
     assert.include(bound, "lane: nipcat-architecture");
     assert.equal(bound.split("</orcabot_binding>").length, 2);
+
+    const withoutMcp = buildRuntimeInstructions({
+      harness: "Antigravity",
+      hasT3Mcp: false,
+      runtimePolicy: {
+        ...base,
+        orcabotBinding: {
+          botId: "local-whale",
+          botName: "哦鲸鲸",
+          laneSlug: null,
+          laneName: null,
+          source: "project",
+        },
+      },
+    });
+    assert.notInclude(withoutMcp, "<orcabot_binding>");
+
+    const omittedMcp = buildRuntimeInstructions({
+      harness: "Antigravity",
+      runtimePolicy: {
+        ...base,
+        orcabotBinding: {
+          botId: "local-whale",
+          botName: "哦鲸鲸",
+          laneSlug: null,
+          laneName: null,
+          source: "project",
+        },
+      },
+    });
+    assert.notInclude(omittedMcp, "<orcabot_binding>");
   });
 });

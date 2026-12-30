@@ -1,15 +1,22 @@
 import * as NodeOS from "node:os";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type { ProviderAdapterRuntimeOrcaBotBinding } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrcaBotDigestRequest,
+  OrcaBotDigestResponse,
+} from "@t3tools/contracts/environmentHttp";
 
 const BindingEntrySchema = Schema.Struct({
   botId: Schema.String,
@@ -54,9 +61,12 @@ const UNBOUND: ResolvedLocalOrcaBotBinding = {
   binding: undefined,
 };
 
-function normPath(path: Path.Path, value: string, isWin32: boolean): string {
-  const resolved = path.resolve(value).replaceAll("/", "\\").replace(/\\+$/, "");
-  return isWin32 ? resolved.toLowerCase() : resolved;
+export function normalizeBindingPath(path: Path.Path, value: string, isWin32: boolean): string {
+  const resolved = path.resolve(value);
+  if (isWin32) {
+    return resolved.replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase();
+  }
+  return resolved === "/" ? "/" : resolved.replace(/\/+$/, "");
 }
 
 function isLocalBotRef(botId: string, botName: string): boolean {
@@ -73,20 +83,35 @@ const resolveGitCommonRoot = Effect.fn("OrcaBotBinding.gitCommonRoot")(function*
   path: Path.Path,
   workspaceRoot: string,
 ) {
-  const dotGit = path.join(workspaceRoot, ".git");
-  const raw = yield* fs.readFileString(dotGit).pipe(Effect.orElseSucceed(() => ""));
-  if (!raw.startsWith("gitdir:")) return undefined;
-  const rawGitDir = raw.slice("gitdir:".length).trim();
-  const gitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(workspaceRoot, rawGitDir);
-  const commonRaw = yield* fs
-    .readFileString(path.join(gitDir, "commondir"))
-    .pipe(Effect.orElseSucceed(() => ""));
-  const commonDir = commonRaw.trim()
-    ? path.isAbsolute(commonRaw.trim())
-      ? commonRaw.trim()
-      : path.resolve(gitDir, commonRaw.trim())
-    : gitDir;
-  return path.basename(commonDir).toLowerCase() === ".git" ? path.dirname(commonDir) : undefined;
+  let current = path.resolve(workspaceRoot);
+  for (let depth = 0; depth < 32; depth += 1) {
+    const dotGit = path.join(current, ".git");
+    const stat = yield* fs.stat(dotGit).pipe(Effect.orElseSucceed(() => null));
+    if (stat !== null) {
+      if (stat.type === "Directory") {
+        return current;
+      }
+      const raw = yield* fs.readFileString(dotGit).pipe(Effect.orElseSucceed(() => ""));
+      if (!raw.startsWith("gitdir:")) return undefined;
+      const rawGitDir = raw.slice("gitdir:".length).trim();
+      const gitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(current, rawGitDir);
+      const commonRaw = yield* fs
+        .readFileString(path.join(gitDir, "commondir"))
+        .pipe(Effect.orElseSucceed(() => ""));
+      const commonDir = commonRaw.trim()
+        ? path.isAbsolute(commonRaw.trim())
+          ? commonRaw.trim()
+          : path.resolve(gitDir, commonRaw.trim())
+        : gitDir;
+      return path.basename(commonDir).toLowerCase() === ".git"
+        ? path.dirname(commonDir)
+        : undefined;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
 });
 
 /**
@@ -158,15 +183,18 @@ export const resolveLocalOrcaBotBinding = Effect.fn("OrcaBotBinding.resolve")(fu
     );
   }
   if (!projectEntry && input.workspaceRoot) {
-    const candidates = new Set([normPath(path, input.workspaceRoot, isWin32)]);
+    const candidates = new Set([normalizeBindingPath(path, input.workspaceRoot, isWin32)]);
     const commonRoot = yield* resolveGitCommonRoot(fs, path, input.workspaceRoot);
-    if (commonRoot) candidates.add(normPath(path, commonRoot, isWin32));
+    if (commonRoot) candidates.add(normalizeBindingPath(path, commonRoot, isWin32));
     for (const [key, entry] of Object.entries(data.projects)) {
-      if (candidates.has(normPath(path, key, isWin32))) {
+      if (candidates.has(normalizeBindingPath(path, key, isWin32))) {
         projectEntry = entry;
         break;
       }
-      if (entry.workspaceRoot && candidates.has(normPath(path, entry.workspaceRoot, isWin32))) {
+      if (
+        entry.workspaceRoot &&
+        candidates.has(normalizeBindingPath(path, entry.workspaceRoot, isWin32))
+      ) {
         projectEntry = entry;
         break;
       }
@@ -191,64 +219,155 @@ export const resolveLocalOrcaBotBinding = Effect.fn("OrcaBotBinding.resolve")(fu
   return UNBOUND;
 });
 
-const decodeJsonRecord = Schema.decodeUnknownEffect(
+export type OrcaHandoffBridgeCommand =
+  | "bridge-options"
+  | "submit-snapshot"
+  | "inspect-item"
+  | "request-return"
+  | "binding-get"
+  | "binding-set"
+  | "submit-digest";
+
+export interface OrcaBridgeExecResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly data: Record<string, unknown> | null;
+}
+
+const decodeJsonRecord = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
 );
 const encodeUnknownJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 /**
- * Optional stdin bridge helper for MCP handlers that may run inside harnesses without FS/Spawner.
+ * Shared timeout-bounded stdin runner for `t3_handoff.py` used by HTTP, Reactor, and MCP.
  */
-export const callOrcaHandoffBridgeOptional = Effect.fn("OrcaBotBinding.bridgeOptional")(function* (
-  command: "binding-get" | "binding-set" | "submit-digest",
-  input: unknown,
-) {
-  const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
-  const pathOpt = yield* Effect.serviceOption(Path.Path);
-  const spawnerOpt = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
-  const platformOpt = yield* Effect.serviceOption(HostProcess.Platform);
-  if (
-    Option.isNone(fsOpt) ||
-    Option.isNone(pathOpt) ||
-    Option.isNone(spawnerOpt) ||
-    Option.isNone(platformOpt)
-  ) {
-    return yield* Effect.fail("Orca handoff bridge services are unavailable in this runtime.");
-  }
-  const script =
-    (yield* Config.String("T3_ORCA_HANDOFF_SCRIPT").pipe(
-      Config.withDefault(""),
-      Effect.orDie,
-    )).trim() ||
-    pathOpt.value.join(NodeOS.homedir(), ".orca", "tools", "t3-handoff", "t3_handoff.py");
-  if (!(yield* fsOpt.value.exists(script).pipe(Effect.orElseSucceed(() => false)))) {
-    return yield* Effect.fail("Local Orca handoff script not found.");
-  }
-  const encoded = yield* encodeUnknownJson(input).pipe(
-    Effect.mapError((err) => (err instanceof Error ? err.message : String(err))),
-  );
-  const handle = yield* spawnerOpt.value
-    .spawn(
-      ChildProcess.make(
-        platformOpt.value === "win32" ? "python" : "python3",
-        [script, command, "--json"],
-        {
-          extendEnv: true,
-          env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
-          stdin: Stream.encodeText(Stream.make(encoded)),
-        },
+export const runOrcaHandoffBridge = Effect.fn("OrcaBotBinding.runBridge")(
+  function* (
+    deps: {
+      readonly fs: FileSystem.FileSystem;
+      readonly path: Path.Path;
+      readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
+      readonly platform: NodeJS.Platform;
+      readonly script?: string | undefined;
+    },
+    command: OrcaHandoffBridgeCommand,
+    input: unknown,
+  ): Effect.fn.Return<OrcaBridgeExecResult, string, Scope.Scope> {
+    const script =
+      deps.script?.trim() ||
+      (yield* Config.String("T3_ORCA_HANDOFF_SCRIPT").pipe(
+        Config.withDefault(""),
+        Effect.orDie,
+      )).trim() ||
+      deps.path.join(NodeOS.homedir(), ".orca", "tools", "t3-handoff", "t3_handoff.py");
+    if (!(yield* deps.fs.exists(script).pipe(Effect.orElseSucceed(() => false)))) {
+      return yield* Effect.fail("Local Orca handoff script not found.");
+    }
+    const encoded = yield* encodeUnknownJson(input).pipe(
+      Effect.mapError((err) => (err instanceof Error ? err.message : String(err))),
+    );
+    const handle = yield* deps.spawner
+      .spawn(
+        ChildProcess.make(
+          deps.platform === "win32" ? "python" : "python3",
+          [script, command, "--json"],
+          {
+            extendEnv: true,
+            env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+            stdin: Stream.encodeText(Stream.make(encoded)),
+          },
+        ),
+      )
+      .pipe(Effect.mapError((err) => (err instanceof Error ? err.message : String(err))));
+    const [stdout, stderr, exitCode] = yield* Effect.all(
+      [
+        Stream.mkString(Stream.decodeText(handle.stdout)),
+        Stream.mkString(Stream.decodeText(handle.stderr)),
+        handle.exitCode,
+      ],
+      { concurrency: 3 },
+    ).pipe(Effect.mapError((err) => (err instanceof Error ? err.message : String(err))));
+    const trimmed = stdout.trim();
+    const decoded = trimmed ? decodeJsonRecord(trimmed) : Option.none();
+    return {
+      exitCode: Number(exitCode),
+      stdout: trimmed,
+      stderr: stderr.trim(),
+      data: Option.isSome(decoded) ? decoded.value : null,
+    };
+  },
+  Effect.scoped,
+  (effect, _deps, command) =>
+    effect.pipe(
+      Effect.timeout(
+        command === "bridge-options" || command === "binding-get" ? "25 seconds" : "80 seconds",
       ),
-    )
-    .pipe(Effect.mapError((err) => (err instanceof Error ? err.message : String(err))));
-  const [output] = yield* Effect.all(
-    [
-      Stream.mkString(Stream.decodeText(handle.stdout)),
-      Stream.runDrain(handle.stderr),
-      handle.exitCode,
-    ],
-    { concurrency: 3 },
-  ).pipe(Effect.mapError((err) => (err instanceof Error ? err.message : String(err))));
-  return yield* decodeJsonRecord(output.trim()).pipe(
-    Effect.mapError((err) => (err instanceof Error ? err.message : String(err))),
+      Effect.mapError((err) => (typeof err === "string" ? err : String(err))),
+    ),
+);
+
+/**
+ * Shared locked digest service so HTTP, Settle Reactor, and MCP `t3_orcabot_sync` serialize
+ * against the exact same `OrcaHandoffStore` per-thread lock.
+ */
+export interface OrcaHandoffDigestServiceShape {
+  readonly digest: (
+    input: OrcaBotDigestRequest & { readonly threadId: ThreadId },
+  ) => Effect.Effect<OrcaBotDigestResponse, string>;
+}
+
+export class OrcaHandoffDigestService extends Context.Service<
+  OrcaHandoffDigestService,
+  OrcaHandoffDigestServiceShape
+>()("t3/orcaHandoff/OrcaBotBinding/OrcaHandoffDigestService") {}
+
+/**
+ * Shared failure message priority: `error -> failureCode -> stderr -> exitCode`.
+ */
+export function formatOrcaBridgeError(
+  command: OrcaHandoffBridgeCommand,
+  exec: Pick<OrcaBridgeExecResult, "exitCode" | "stderr" | "data">,
+): string {
+  return (
+    (typeof exec.data?.error === "string" && exec.data.error) ||
+    (typeof exec.data?.failureCode === "string" && exec.data.failureCode) ||
+    exec.stderr ||
+    `Orca bridge ${command} failed (exit ${exec.exitCode}).`
   );
-}, Effect.scoped);
+}
+
+/**
+ * Optional strict bridge helper for MCP handlers running outside the full server layer.
+ */
+export const callOrcaHandoffBridgeStrictOptional = Effect.fn("OrcaBotBinding.bridgeStrictOptional")(
+  function* (command: "binding-get" | "binding-set" | "submit-digest", input: unknown) {
+    const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const pathOpt = yield* Effect.serviceOption(Path.Path);
+    const spawnerOpt = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+    const platformOpt = yield* Effect.serviceOption(HostProcess.Platform);
+    if (
+      Option.isNone(fsOpt) ||
+      Option.isNone(pathOpt) ||
+      Option.isNone(spawnerOpt) ||
+      Option.isNone(platformOpt)
+    ) {
+      return yield* Effect.fail("Orca handoff bridge services are unavailable in this runtime.");
+    }
+    const exec = yield* runOrcaHandoffBridge(
+      {
+        fs: fsOpt.value,
+        path: pathOpt.value,
+        spawner: spawnerOpt.value,
+        platform: platformOpt.value,
+      },
+      command,
+      input,
+    );
+    if (exec.exitCode !== 0 || exec.data?.ok !== true) {
+      return yield* Effect.fail(formatOrcaBridgeError(command, exec));
+    }
+    return exec.data;
+  },
+);

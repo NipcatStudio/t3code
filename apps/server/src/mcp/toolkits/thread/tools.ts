@@ -304,6 +304,7 @@ const OrcaBotSyncTool = Tool.make("t3_orcabot_sync", {
     bot: Schema.optional(Schema.String),
     lane: Schema.optional(Schema.String),
     setProjectDefault: Schema.optional(Schema.Boolean),
+    clearProjectDefault: Schema.optional(Schema.Boolean),
   }),
   success: Schema.Record(Schema.String, Schema.Unknown),
   failure: OrchestratorMcpFailure,

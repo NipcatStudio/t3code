@@ -3053,6 +3053,8 @@ export function makeClaudeQueryOptions(input: {
   readonly cwd: string | null;
   /** The thread's other folders: listed in the system prompt and granted as directories. */
   readonly workspace?: ProviderAdapter.ProviderAdapterRuntimePolicy["workspace"];
+  /** Optional local OrcaBot binding for lightweight `t3-digest` milestone sync. */
+  readonly orcabotBinding?: ProviderAdapter.ProviderAdapterRuntimePolicy["orcabotBinding"];
   readonly attachmentsDir?: string;
   readonly settings?: ClaudeSettings;
   readonly promptSuggestions?: boolean;
@@ -3236,7 +3238,12 @@ export function makeClaudeQueryOptions(input: {
         buildRuntimeInstructions({
           harness: "Claude Code",
           agentFeedback,
-          runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
+          hasT3Mcp: input.mcpServers?.[CLAUDE_T3_MCP_SERVER] !== undefined,
+          runtimePolicy: {
+            cwd: input.cwd,
+            workspace: input.workspace,
+            orcabotBinding: input.orcabotBinding,
+          },
         }) +
           CLAUDE_BACKGROUND_MOVE_INSTRUCTIONS +
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
@@ -4702,11 +4709,13 @@ export function claudeEffectiveQueryPolicyKey(
     /** Identifies the workspace variables: a process keeps the ones it started with. */
     readonly environmentKey?: string;
   },
-  // Folders are fixed when a query starts, so a changed list needs a new one.
+  // Folders and OrcaBot binding are fixed when a query starts, so a change needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterRuntimePolicy["workspace"],
+  orcabotBinding?: ProviderAdapter.ProviderAdapterRuntimePolicy["orcabotBinding"],
 ): string {
   return JSON.stringify({
     workspace,
+    orcabotBinding,
     environment: mcpOverrides.environmentKey ?? "[]",
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
@@ -16752,6 +16761,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             queryPolicy,
             { ...mcpOverrides, environmentKey },
             turnInput.runtimePolicy.workspace,
+            turnInput.runtimePolicy.orcabotBinding,
           );
           const backgroundWorkPolicyKey = claudeEffectiveQueryPolicyKey(queryPolicy, {
             ...mcpOverrides,
@@ -17043,6 +17053,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(turnInput.runtimePolicy.workspace === undefined
               ? {}
               : { workspace: turnInput.runtimePolicy.workspace }),
+            ...(turnInput.runtimePolicy.orcabotBinding === undefined
+              ? {}
+              : { orcabotBinding: turnInput.runtimePolicy.orcabotBinding }),
             attachmentsDir,
             settings: adapterOptions.settings,
             promptSuggestions,

@@ -1,4 +1,3 @@
-import * as NodeOS from "node:os";
 import {
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
@@ -28,11 +27,10 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { annotateEnvironmentRequest, requireEnvironmentScope } from "../auth/http.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
@@ -42,8 +40,14 @@ import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import * as Option from "effect/Option";
 import {
+  OrcaHandoffDigestService,
+  formatOrcaBridgeError,
+  runOrcaHandoffBridge,
+  type OrcaHandoffBridgeCommand,
+} from "./OrcaBotBinding.ts";
+import {
+  contextFacts,
   handoffError,
-  encodeJson,
   digest,
   resolveWorkspace,
   makeSnapshotReader,
@@ -75,9 +79,6 @@ const decodeRouting = Schema.decodeUnknownEffect(
       availableLanes: Schema.Array(OrcaHandoffLaneOption),
     }),
   }),
-);
-const decodeJson = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
 );
 function internal(cause: unknown) {
   return new EnvironmentInternalError({
@@ -255,50 +256,29 @@ export const makeBridge = Effect.gen(function* () {
     (yield* Config.String("T3_ORCA_HANDOFF_SCRIPT").pipe(
       Config.withDefault(""),
       Effect.orDie,
-    )).trim() || path.join(NodeOS.homedir(), ".orca", "tools", "t3-handoff", "t3_handoff.py");
-  const call = Effect.fn("OrcaHandoff.bridge")(
-    function* (
-      command:
-        | "bridge-options"
-        | "submit-snapshot"
-        | "inspect-item"
-        | "request-return"
-        | "binding-get"
-        | "binding-set"
-        | "submit-digest",
-      input: unknown,
-    ) {
-      if (!(yield* fs.exists(script)))
-        return yield* handoffError("Local Orca handoff script not found.");
-      const handle = yield* spawner.spawn(
-        ChildProcess.make(
-          platform === "win32" ? "python" : "python3",
-          [script, command, "--json"],
-          {
-            extendEnv: true,
-            env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
-            stdin: Stream.encodeText(Stream.make(yield* encodeJson(input))),
-          },
-        ),
-      );
-      const [output] = yield* Effect.all(
-        [
-          Stream.mkString(Stream.decodeText(handle.stdout)),
-          Stream.runDrain(handle.stderr),
-          handle.exitCode,
-        ],
-        { concurrency: 3 },
-      );
-      return yield* decodeJson(output.trim());
-    },
-    Effect.scoped,
-    (effect, command) =>
-      effect.pipe(
-        Effect.timeout(
-          command === "bridge-options" || command === "binding-get" ? "25 seconds" : "80 seconds",
-        ),
-      ),
-  );
+    )).trim() || undefined;
+  const callRaw = (command: OrcaHandoffBridgeCommand, input: unknown) =>
+    runOrcaHandoffBridge({ fs, path, spawner, platform, script }, command, input).pipe(
+      Effect.mapError(handoffError),
+    );
+  const call = Effect.fn("OrcaHandoff.bridge")(function* (
+    command: OrcaHandoffBridgeCommand,
+    input: unknown,
+  ) {
+    const exec = yield* callRaw(command, input);
+    if (exec.data !== null) {
+      if (
+        (command === "binding-get" || command === "binding-set") &&
+        (exec.exitCode !== 0 || exec.data.ok !== true)
+      ) {
+        return yield* handoffError(formatOrcaBridgeError(command, exec));
+      }
+      return exec.data;
+    }
+    return yield* handoffError(
+      exec.stderr || `Orca bridge ${command} returned invalid JSON (exit ${exec.exitCode}).`,
+    );
+  });
   const routes = Effect.fn("OrcaHandoff.routes")(function* (
     facts: SnapshotFacts,
     bot?: string,
@@ -315,17 +295,157 @@ export const makeBridge = Effect.gen(function* () {
       );
     return yield* decodeRouting(raw);
   });
-  return { routes, call, submit: (payload: unknown) => call("submit-snapshot", payload) };
+  return { routes, call, callRaw, submit: (payload: unknown) => call("submit-snapshot", payload) };
 });
 
 const decodeBindingResponse = Schema.decodeUnknownEffect(OrcaBotBindingResponse);
-const decodeDigestResponse = Schema.decodeUnknownEffect(OrcaBotDigestResponse);
+const decodeDigestResponseOption = Schema.decodeUnknownOption(OrcaBotDigestResponse);
+
+function normalizeDigestPayload(exec: {
+  readonly exitCode: number;
+  readonly stderr: string;
+  readonly data: Record<string, unknown> | null;
+}) {
+  if (exec.data !== null && !(exec.exitCode !== 0 && exec.data.ok === true)) {
+    const decoded = decodeDigestResponseOption(exec.data);
+    if (Option.isSome(decoded)) {
+      return Effect.succeed(decoded.value);
+    }
+  }
+  const rawAction = exec.data?.action;
+  const action: OrcaBotDigestResponse["action"] =
+    rawAction === "reconciling" ? "reconciling" : "blocked";
+  return Effect.succeed({
+    ok: false,
+    action,
+    reusedExisting: false,
+    itemUid: typeof exec.data?.itemUid === "string" ? exec.data.itemUid : null,
+    itemNumber:
+      typeof exec.data?.itemNumber === "number" && Number.isSafeInteger(exec.data.itemNumber)
+        ? exec.data.itemNumber
+        : null,
+    botName: typeof exec.data?.botName === "string" ? exec.data.botName : "",
+    laneSlug: typeof exec.data?.laneSlug === "string" ? exec.data.laneSlug : null,
+    digestFile: typeof exec.data?.digestFile === "string" ? exec.data.digestFile : null,
+    failureCode:
+      typeof exec.data?.failureCode === "string"
+        ? exec.data.failureCode
+        : exec.exitCode !== 0 && exec.data?.ok === true
+          ? "bridge_exit_nonzero"
+          : "invalid_request",
+    error: formatOrcaBridgeError("submit-digest", exec),
+  } satisfies OrcaBotDigestResponse);
+}
+
+/**
+ * Shared locked digest executor for HTTP, Settle Reactor, and MCP `t3_orcabot_sync`.
+ */
+export const makeDigestExecutor = Effect.gen(function* () {
+  const config = yield* ServerConfig;
+  const store = yield* makeStore(config.stateDir);
+  const bridge = yield* makeBridge;
+  const projections = yield* ProjectionStoreV2;
+  const projects = yield* ProjectService;
+
+  const digestOne = Effect.fn("OrcaHandoff.digest")(function* (input: OrcaBotDigestRequest) {
+    return yield* store.exclusive(
+      input.threadId,
+      Effect.gen(function* () {
+        const prior = yield* store.latest(input.threadId);
+        const handoffActive = prior !== null && (prior.itemNumber !== null || hasPending(prior));
+        const kind = input.kind ?? "milestone";
+        if (handoffActive) {
+          if (kind === "settle" || kind === "patrol") {
+            return {
+              ok: true,
+              action: "skipped_handed_off",
+              reusedExisting: false,
+              itemUid: null,
+              itemNumber: null,
+              botName: "",
+              laneSlug: null,
+              digestFile: null,
+            } satisfies OrcaBotDigestResponse;
+          }
+          return {
+            ok: false,
+            action: "blocked",
+            reusedExisting: false,
+            itemUid: null,
+            itemNumber: null,
+            botName: "",
+            laneSlug: null,
+            digestFile: null,
+            failureCode: "already_handed_off",
+            error: "Thread is already handed off to OrcaBot.",
+          } satisfies OrcaBotDigestResponse;
+        }
+        const records = yield* projections.getThreadRecords(
+          input.threadId,
+          ["messages", "runs", "turnItems", "plans"],
+          { messageRoles: ["user", "assistant"] },
+        );
+        const { thread } = records;
+        const project = Option.getOrUndefined(yield* projects.getById(thread.projectId));
+        const workspaceRoot = resolveWorkspace(thread.worktreePath, project?.workspaceRoot);
+        const shell = yield* projections.getThreadShell(input.threadId);
+        const messages = contextFacts(records).messages;
+        const latestRunId =
+          shell?.activeRunId ?? records.runs.at(-1)?.id ?? messages.at(-1)?.runId ?? null;
+        const exec = yield* bridge.callRaw("submit-digest", {
+          thread: {
+            threadId: thread.id,
+            projectId: thread.projectId,
+            title: thread.title,
+            worktreePath: thread.worktreePath,
+            itemCount: shell?.itemCount ?? messages.length,
+            latestRunId,
+            updatedAt: DateTime.formatIso(thread.updatedAt),
+          },
+          serverHandoffActive: false,
+          workspacePath: workspaceRoot ?? "",
+          git: {
+            worktreePath: workspaceRoot ?? "",
+            branch: thread.branch ?? null,
+          },
+          messages,
+          execute: true,
+          digestOptions: {
+            kind,
+            ...(input.title ? { title: input.title } : {}),
+            ...(input.summary ? { summary: input.summary } : {}),
+            ...(input.artifacts ? { artifacts: input.artifacts } : {}),
+            ...(input.linearIssues ? { linearIssues: input.linearIssues } : {}),
+            ...(input.bot ? { bot: input.bot } : {}),
+            ...(input.lane ? { lane: input.lane } : {}),
+          },
+        });
+        return yield* normalizeDigestPayload(exec);
+      }),
+    );
+  });
+
+  return { digest: digestOne };
+});
+
+export const digestServiceLayer = Layer.effect(
+  OrcaHandoffDigestService,
+  makeDigestExecutor.pipe(
+    Effect.map(({ digest }) => ({
+      digest: (input) =>
+        digest(input).pipe(
+          Effect.mapError((err) => (err instanceof Error ? err.message : String(err))),
+        ),
+    })),
+  ),
+);
 
 export const makeService = Effect.gen(function* () {
   const config = yield* ServerConfig;
   const store = yield* makeStore(config.stateDir);
   const read = yield* makeSnapshotReader;
   const bridge = yield* makeBridge;
+  const digestExecutor = yield* makeDigestExecutor;
   const orchestrator = yield* OrchestratorV2;
   const projections = yield* ProjectionStoreV2;
   const projects = yield* ProjectService;
@@ -557,48 +677,31 @@ export const makeService = Effect.gen(function* () {
   }
   const threadContext = Effect.fn("OrcaHandoff.threadContext")(function* (
     threadId: OrcaHandoffExecuteRequest["threadId"],
-    withMessages: boolean,
   ) {
-    const records = yield* projections.getThreadRecords(
-      threadId,
-      withMessages ? ["messages", "runs"] : [],
-      withMessages ? { messageRoles: ["user", "assistant"] } : undefined,
-    );
+    const records = yield* projections.getThreadRecords(threadId, []);
     const { thread } = records;
     const project = Option.getOrUndefined(yield* projects.getById(thread.projectId));
     const workspaceRoot = resolveWorkspace(thread.worktreePath, project?.workspaceRoot);
-    const shell = yield* projections.getThreadShell(threadId);
-    const messages = withMessages
-      ? records.messages
-          .filter((m) => m.role === "user" || m.role === "assistant")
-          .slice(-12)
-          .map((m) => ({ id: m.id, role: m.role, text: m.text, runId: m.runId }))
-      : [];
-    return { thread, workspaceRoot, shell, messages };
+    return { thread, workspaceRoot };
   });
 
   const bindingGet = Effect.fn("OrcaHandoff.bindingGet")(function* (
     input: OrcaBotBindingGetRequest,
   ) {
-    const { thread, workspaceRoot } = yield* threadContext(input.threadId, false);
+    const { thread, workspaceRoot } = yield* threadContext(input.threadId);
     const raw = yield* bridge.call("binding-get", {
       threadId: input.threadId,
       projectId: thread.projectId,
       workspaceRoot,
       ...(input.bot ? { bot: input.bot } : {}),
     });
-    if (raw.ok !== true) {
-      return yield* handoffError(
-        typeof raw.error === "string" ? raw.error : "Could not read OrcaBot binding.",
-      );
-    }
     return yield* decodeBindingResponse(raw);
   });
 
   const bindingSet = Effect.fn("OrcaHandoff.bindingSet")(function* (
     input: OrcaBotBindingSetRequest,
   ) {
-    const { thread, workspaceRoot } = yield* threadContext(input.threadId, false);
+    const { thread, workspaceRoot } = yield* threadContext(input.threadId);
     const raw = yield* bridge.call("binding-set", {
       threadId: input.threadId,
       projectId: thread.projectId,
@@ -613,43 +716,7 @@ export const makeService = Effect.gen(function* () {
         ? { clearProjectDefault: input.clearProjectDefault }
         : {}),
     });
-    if (raw.ok !== true) {
-      return yield* handoffError(
-        typeof raw.error === "string" ? raw.error : "Could not update OrcaBot binding.",
-      );
-    }
-    return yield* bindingGet({ threadId: input.threadId });
-  });
-
-  const digestOne = Effect.fn("OrcaHandoff.digest")(function* (input: OrcaBotDigestRequest) {
-    const { thread, workspaceRoot, shell, messages } = yield* threadContext(input.threadId, true);
-    const raw = yield* bridge.call("submit-digest", {
-      thread: {
-        threadId: thread.id,
-        projectId: thread.projectId,
-        title: thread.title,
-        worktreePath: thread.worktreePath,
-        itemCount: shell?.itemCount ?? messages.length,
-        updatedAt: DateTime.formatIso(thread.updatedAt),
-      },
-      workspacePath: workspaceRoot ?? "",
-      git: {
-        worktreePath: workspaceRoot ?? "",
-        branch: thread.branch ?? null,
-      },
-      messages,
-      execute: true,
-      digestOptions: {
-        kind: input.kind ?? "milestone",
-        ...(input.title ? { title: input.title } : {}),
-        ...(input.summary ? { summary: input.summary } : {}),
-        ...(input.artifacts ? { artifacts: input.artifacts } : {}),
-        ...(input.linearIssues ? { linearIssues: input.linearIssues } : {}),
-        ...(input.bot ? { bot: input.bot } : {}),
-        ...(input.lane ? { lane: input.lane } : {}),
-      },
-    });
-    return yield* decodeDigestResponse(raw);
+    return yield* decodeBindingResponse(raw);
   });
 
   const refresh = exclusive(
@@ -673,7 +740,7 @@ export const makeService = Effect.gen(function* () {
     ),
     bindingGet,
     bindingSet,
-    digest: exclusive(digestOne),
+    digest: digestExecutor.digest,
     refresh,
     status: observation.status,
   };

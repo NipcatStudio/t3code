@@ -361,7 +361,7 @@ jobs:
             mac_line="${MAC_STATUS:-$MAC_RESULT}"
           fi
           base_ver="${RELEASE_VERSION%%-*}"
-          notes="$(printf 'T3 Code %s — upstream T3 Code v%s with native Tencent Gongfeng (API v3) forge provider, single-project linked-worktree guardrail & --worktree-path CLI support, tracked-folder PR routing, cross-machine zero-CORS Review Kit auto-reveal, and native Hand off to OrcaBot.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG/ZIP: %s\n' "$RELEASE_VERSION" "$base_ver" "$win_line" "$mac_line")"
+          notes="$(printf 'T3 Code %s — upstream T3 Code v%s with native Tencent Gongfeng (API v3) forge provider, single-project linked-worktree guardrail & --worktree-path CLI support, tracked-folder PR routing, cross-machine zero-CORS Review Kit auto-reveal, native Hand off to OrcaBot, and session-bound local OrcaBot memory/ledger sync.\n\n- Windows x64 NSIS: %s\n- macOS arm64 DMG/ZIP: %s\n' "$RELEASE_VERSION" "$base_ver" "$win_line" "$mac_line")"
           if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist-release/* -R "$GITHUB_REPOSITORY" --clobber
           else

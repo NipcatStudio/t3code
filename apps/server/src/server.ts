@@ -862,6 +862,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     }),
   ).pipe(
     Layer.provide(OrcaBotSyncReactor.layer),
+    Layer.provide(OrcaHandoffHttp.digestServiceLayer),
     Layer.provide(ProjectionStoreV2.layer),
     Layer.provide(RuntimeLayer.layerProjectService),
   ),
@@ -1097,6 +1098,12 @@ const layerMakeRoutes = Layer.mergeAll(
   McpHttpServer.layer.pipe(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+    Layer.provide(
+      OrcaHandoffHttp.digestServiceLayer.pipe(
+        Layer.provide(ProjectionStoreV2.layer),
+        Layer.provide(RuntimeLayer.layerProjectService),
+      ),
+    ),
     Layer.provide(ProjectionStoreV2.layer),
   ),
   // Follows delegated tasks running in linked environments, including after a restart.

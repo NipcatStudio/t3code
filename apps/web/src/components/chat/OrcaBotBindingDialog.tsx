@@ -131,6 +131,7 @@ function OrcaBotBindingDialog({
   const [mode, setMode] = useState<"inherit" | "bound" | "disabled" | null>(null);
   const [pickedLane, setPickedLane] = useState<string | undefined>(undefined);
   const [setProjectDefault, setSetProjectDefault] = useState(false);
+  const [clearProjectDefault, setClearProjectDefault] = useState(false);
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
@@ -143,9 +144,32 @@ function OrcaBotBindingDialog({
       : data?.binding?.botId === activeBotId
         ? (data?.binding?.laneSlug ?? "")
         : "";
+  const isDirty =
+    data !== null &&
+    (effectiveThreadMode !== data.threadMode ||
+      setProjectDefault ||
+      clearProjectDefault ||
+      (effectiveThreadMode === "bound" &&
+        (activeBotId !== data.binding?.botId ||
+          (activeLaneSlug || null) !== (data.binding?.laneSlug ?? null))));
+
+  const savedBotAvailable =
+    data !== null &&
+    data.effectiveMode === "bound" &&
+    data.orcaError === null &&
+    data.binding !== null &&
+    data.bots.some((b) => b.botId === data.binding?.botId);
+
+  const refreshBaseBindingAtom = () => {
+    if (queryKey === baseKey) {
+      refresh();
+      return;
+    }
+    appAtomRegistry.refresh(orcaBotBindingAtom(baseKey));
+  };
 
   const handleSave = () => {
-    if (!data || saving) return;
+    if (!data || saving || syncing) return;
     if ((effectiveThreadMode === "bound" || setProjectDefault) && !activeBotId) {
       toastManager.add({ type: "warning", title: gt`Choose a local OrcaBot first.` });
       return;
@@ -162,6 +186,7 @@ function OrcaBotBindingDialog({
           }
         : {}),
       ...(setProjectDefault ? { setProjectDefault: true } : {}),
+      ...(clearProjectDefault ? { clearProjectDefault: true } : {}),
     }).then((res) => {
       setSaving(false);
       if (res._tag === "Failure") {
@@ -174,8 +199,7 @@ function OrcaBotBindingDialog({
         });
         return;
       }
-      refresh();
-      appAtomRegistry.refresh(orcaBotBindingAtom(baseKey));
+      refreshBaseBindingAtom();
       toastManager.add({
         type: "success",
         title: gt`OrcaBot binding updated`,
@@ -185,14 +209,12 @@ function OrcaBotBindingDialog({
   };
 
   const handleSyncNow = () => {
-    if (!data || syncing) return;
+    if (!savedBotAvailable || syncing || saving || isDirty) return;
     setSyncing(true);
     void runAtomCommand(appAtomRegistry, orcaBotDigestCommand, {
       environmentId: threadRef.environmentId,
       threadId: threadRef.threadId,
       kind: "manual",
-      ...(effectiveThreadMode === "bound" && activeBotId ? { bot: activeBotId } : {}),
-      ...(effectiveThreadMode === "bound" && activeLaneSlug ? { lane: activeLaneSlug } : {}),
     }).then((res) => {
       setSyncing(false);
       if (res._tag === "Failure") {
@@ -205,8 +227,7 @@ function OrcaBotBindingDialog({
         });
         return;
       }
-      refresh();
-      appAtomRegistry.refresh(orcaBotBindingAtom(baseKey));
+      refreshBaseBindingAtom();
       const val = res.value;
       if (!val.ok) {
         toastManager.add({
@@ -274,6 +295,12 @@ function OrcaBotBindingDialog({
                     <span>{gt`No project default configured`}</span>
                   )}
                 </div>
+
+                {data.orcaError ? (
+                  <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive">
+                    {data.orcaError}
+                  </div>
+                ) : null}
 
                 <RadioGroup
                   value={effectiveThreadMode}
@@ -358,10 +385,28 @@ function OrcaBotBindingDialog({
                 <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
                   <Checkbox
                     checked={setProjectDefault}
-                    onCheckedChange={(checked) => setSetProjectDefault(checked === true)}
+                    onCheckedChange={(checked) => {
+                      const next = checked === true;
+                      setSetProjectDefault(next);
+                      if (next) setClearProjectDefault(false);
+                    }}
                   />
                   <span>{gt`Also set as default for new threads in this project`}</span>
                 </label>
+
+                {data.projectDefault ? (
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                    <Checkbox
+                      checked={clearProjectDefault}
+                      onCheckedChange={(checked) => {
+                        const next = checked === true;
+                        setClearProjectDefault(next);
+                        if (next) setSetProjectDefault(false);
+                      }}
+                    />
+                    <span>{gt`Clear project default OrcaBot`}</span>
+                  </label>
+                ) : null}
 
                 {data.lastDigest?.lastItemNumber ? (
                   <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -381,7 +426,7 @@ function OrcaBotBindingDialog({
             <Button
               variant="outline"
               size="sm"
-              disabled={!data || syncing || data.effectiveMode === "unbound"}
+              disabled={!savedBotAvailable || syncing || saving || isDirty}
               onClick={handleSyncNow}
             >
               <RefreshCwIcon className="size-3.5" aria-hidden />
@@ -391,7 +436,7 @@ function OrcaBotBindingDialog({
               <Button variant="ghost" size="sm" onClick={onClose}>
                 {gt`Cancel`}
               </Button>
-              <Button size="sm" disabled={!data || saving} onClick={handleSave}>
+              <Button size="sm" disabled={!data || saving || syncing} onClick={handleSave}>
                 {saving ? gt`Saving…` : gt`Save`}
               </Button>
             </div>

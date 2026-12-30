@@ -1083,7 +1083,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
       workspaceInstructions === ""
         ? undefined
         : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
-    const orcaInstructions = buildOrcaBotBindingInstructions(input.runtimePolicy);
+    const orcaInstructions =
+      input.hasT3Mcp === true ? buildOrcaBotBindingInstructions(input.runtimePolicy) : "";
     const orcaContext =
       orcaInstructions === ""
         ? undefined
