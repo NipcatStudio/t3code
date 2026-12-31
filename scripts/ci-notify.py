@@ -88,6 +88,62 @@ def classify(log, steps=()):
         category, advice = "未知", "检查运行记录中首个失败步骤及原始日志。"
     return dict(category=category, cause="具体根因未核实", advice=advice, confidence="仅阶段信息，非根因判定")
 
+def causal_identity(log):
+    """Bounded normalized evidence digest; never persist or display raw log text.
+
+    Prefer an actual test identifier or explicit causal message over an error
+    family or exit status. Generic/bare errors remain uncertain and require a
+    cooldown, not indefinite suppression.
+    """
+    anchors = []
+    for raw in log.splitlines():
+        if "\x1b[36;1m" in raw or "::add-mask::" in raw or "##[group]Run " in raw:
+            continue
+        line = ANSI.sub("",raw)
+        line = re.sub(r"^\d{4}-\d{2}-\d{2}T\S+\s+","",line).strip()
+        line = re.sub(r"^##\[error\]\s*","",line, flags=re.I)
+        if not line or re.match(r"(?:echo|printf|if|elif|grep|curl|exit|set)\b",line,re.I):
+            continue
+        if re.fullmatch(r"(?:process completed with exit code\s+\d+\.?|build failed(?: in \S+)?|command(?: exited| failed)(?: with .*?)?|assertionerror|error|fatal|failed|test failed|tests failed)[.:\s]*",line,re.I):
+            continue
+        # Test identity and concrete causal lines; skip routine log chatter.
+        if not re.search(r"(?:^FAIL:\s*\S+|^ERROR:\s*\S+|AssertionError:\s*\S+|\berror(?:\s+TS\d+)?\s*:\s*\S+|\b(?:tsconfig not found|artifact storage quota has been hit|no space left on device|cannot find (?:module|package)|could not resolve|failed to resolve|permission denied|connection reset)\b)",line,re.I):
+            continue
+        # Match precise known infrastructure cause independent of per-run IDs.
+        if re.search(r"artifact storage quota has been hit",line,re.I):
+            line = "artifact storage quota has been hit"
+        elif re.search(r"no space left on device",line,re.I):
+            line = "no space left on device"
+        line = clean(line,400)
+        line = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b","[uuid]",line,flags=re.I)
+        line = re.sub(r"\brun(?:_id| id| #)\s*[:=]?\s*\d+\b","run [id]",line,flags=re.I)
+        line = re.sub(r"\b\d+(?:\.\d+)?\s*(?:ms|seconds|secs)\b","[duration]",line,flags=re.I)
+        line = re.sub(r"\s+"," ",line).strip()
+        if line and line not in anchors:
+            anchors.append(line)
+        if len(anchors) >= 4:
+            break
+    if not anchors:
+        return ""
+    return hashlib.sha256(json.dumps(anchors,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+
+def notification_eligible(candidate, history, now, cooldown_seconds=1800):
+    """Pure policy for future durable ledger; caller must serialize writes/sends.
+    Ordinary green verification records a recovery internally, but no email.
+    An uncertain match expires. Complete release tags are permanent sent keys.
+    No transport or state-store side effects in preview.
+    """
+    if not candidate.candidate:
+        return False
+    related = [e for e in history if e.get("episode_key")==candidate.episode_key]
+    if candidate.dedupe_scope == "release":
+        return not any(e.get("status")=="sent" and e.get("fingerprint")==candidate.fingerprint for e in related)
+    recovery = max((e["at"] for e in related if e.get("status")=="recovered"),default=-1)
+    matches = [e for e in related if e.get("status")=="sent" and e.get("fingerprint")==candidate.fingerprint and e["at"]>recovery]
+    if candidate.dedupe_scope=="unknown-cooldown":
+        return not any(now-e["at"]<cooldown_seconds for e in matches)
+    return not matches
+
 def facts(repo, run_id, token):
     failed = []
     log = []
@@ -178,14 +234,17 @@ class Preview:
     body: str
     fingerprint: str
     candidate: bool
+    dedupe_scope: str = ""
+    episode_key: str = ""
 
 def preview(product, kind, state, tag="", detail="", repo="", run_id="", token="", failed=None, log="", logs_unavailable=False, release=None):
     key = "|".join((repo.lower(), product, kind, tag))
+    episode_key = hashlib.sha256(key.encode()).hexdigest()
     version = f" {tag}" if tag else ""
     link = f"https://github.com/{repo}/actions/runs/{run_id}" if re.fullmatch(r"\d+",run_id) else ""
     if state in {"pending","unknown","silent"} or (kind == "verify" and state == "complete"):
         text = {"pending":"仍在等待发布/恢复，不生成邮件", "unknown":"无法核实结果，不宣布成功", "silent":"非关键通知已抑制", "complete":"普通验证通过，不生成邮件"}[state]
-        return Preview(f"[{product}]{version} {text}", md(detail), "", False)
+        return Preview(f"[{product}]{version} {text}", md(detail), "", False, episode_key=episode_key)
     if state == "failed":
         failed = failed or []
         all_steps = [s for _,ss in failed for s in ss]
@@ -201,8 +260,11 @@ def preview(product, kind, state, tag="", detail="", repo="", run_id="", token="
             rows.append("部分日志不可访问；未将日志接口错误当作构建根因。")
         if link:
             rows.append(f"[运行记录]({link})")
-        key += "|failed|" + diagnosis["category"] + "|" + diagnosis["cause"] + "|" + "|".join(all_steps)
-        return Preview(f"❌ [{product}]{version} {'验证' if kind=='verify' else '发版'}失败", "\n\n".join(rows), hashlib.sha256(key.encode()).hexdigest(), True)
+        stage_identity = sorted((clean(job,120),sorted(clean(step,120) for step in steps)) for job,steps in failed)
+        cause_identity = causal_identity(log)
+        scope = "incident" if cause_identity else "unknown-cooldown"
+        key += "|failed|" + diagnosis["category"] + "|" + diagnosis["cause"] + "|" + json.dumps(stage_identity,ensure_ascii=False,separators=(",",":")) + "|" + cause_identity
+        return Preview(f"❌ [{product}]{version} {'验证' if kind=='verify' else '发版'}失败", "\n\n".join(rows), hashlib.sha256(key.encode()).hexdigest(), True, scope, episode_key)
     if state == "complete" and kind == "release":
         if release is None:
             return Preview(f"[{product}]{version} 资产核验不可用", "不宣布发版完成。", "", False)
@@ -212,7 +274,7 @@ def preview(product, kind, state, tag="", detail="", repo="", run_id="", token="
             rows += ["**更新摘要**"] + ["- " + md(n,180) for n in notes]
         rows += ["**实际安装包**"] + [f"- [{md(n,180)}]({url})" for n,url in assets]
         rows += [f"[Release](https://github.com/{repo}/releases/tag/{urllib.parse.quote(tag,safe='')})"]
-        return Preview(f"✅ [{product}]{version} 发版完成", "\n\n".join(rows), hashlib.sha256((key+"|complete").encode()).hexdigest(), True)
+        return Preview(f"✅ [{product}]{version} 发版完成", "\n\n".join(rows), hashlib.sha256((key+"|complete").encode()).hexdigest(), True, "release", episode_key)
     raise ValueError("invalid notification state")
 
 def main():
@@ -250,7 +312,7 @@ def main():
     # activation steps and must not be enabled by repository log content.
     lines = ["## CI 中文邮件预览（未发送）", "", "主题：" + md(p.subject), "", p.body]
     if p.candidate:
-        lines += ["", "去重候选指纹：" + p.fingerprint, "", "LLM：" + llm_status + "。"]
+        lines += ["", "去重候选指纹：" + p.fingerprint, "", "去重范围：" + {"release":"同一发布版本","incident":"同一故障，已核实恢复后重新计入","unknown-cooldown":"证据不完整，仅短时间合并"}[p.dedupe_scope], "", "LLM：" + llm_status + "。"]
     else:
         lines += ["", "邮件候选：否。"]
     summary = "\n".join(lines) + "\n"
