@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Nipcat CI 中文通知预览 v1. No external delivery; LLM adapter is opt-in."""
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -198,6 +199,31 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 
+def normalize_llm_endpoint(raw):
+    """Accept an HTTPS OpenAI-compatible base URL or chat-completions URL."""
+    try:
+        parsed = urllib.parse.urlsplit(raw.strip())
+        host = parsed.hostname
+        if (parsed.scheme != "https" or not host or parsed.username or parsed.password
+                or parsed.query or parsed.fragment):
+            return ""
+        # Do not accept malformed explicit ports or local IP literals.
+        _ = parsed.port
+        try:
+            if not ipaddress.ip_address(host).is_global:
+                return ""
+        except ValueError:
+            pass
+        path = parsed.path.rstrip("/")
+        if not path.endswith("/chat/completions"):
+            if path.endswith(("/responses", "/messages", "/embeddings", "/completions")):
+                return ""
+            path = (path or "/v1") + "/chat/completions"
+        return parsed._replace(path=path).geturl()
+    except (ValueError, AttributeError):
+        return ""
+
+
 def llm_triage(diagnosis, failed, detail):
     """Optional OpenAI-compatible inference. Never sends raw logs.
     Enable only after owner approves endpoint/model and data audience.
@@ -205,7 +231,7 @@ def llm_triage(diagnosis, failed, detail):
     """
     if os.getenv("CI_NOTIFY_LLM_ENABLED") != "true":
         return None, "未启用；当前为规则初筛"
-    endpoint = os.getenv("CI_NOTIFY_LLM_ENDPOINT", "")
+    endpoint = normalize_llm_endpoint(os.getenv("CI_NOTIFY_LLM_ENDPOINT", ""))
     model = os.getenv("CI_NOTIFY_LLM_MODEL", "")
     key = os.getenv("CI_NOTIFY_LLM_API_KEY", "")
     parsed = urllib.parse.urlparse(endpoint)
@@ -221,10 +247,16 @@ def llm_triage(diagnosis, failed, detail):
         with urllib.request.build_opener(NoRedirect()).open(request,timeout=30) as response:
             body=response.read(100000)
         content=json.loads(body)["choices"][0]["message"]["content"]
+        if isinstance(content, str):
+            fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", content, re.I | re.S)
+            if fenced:
+                content = fenced.group(1)
         result=json.loads(content)
         if not all(isinstance(result.get(k),str) and result[k].strip() for k in ("summary","next_check","uncertainty")):
             raise ValueError("invalid LLM output")
         return {k:clean(result[k],220) for k in ("summary","next_check","uncertainty")}, "已生成建议，需结合日志复核"
+    except urllib.error.HTTPError as exc:
+        return None, f"模型接口 HTTP {exc.code}；保留规则初筛"
     except (ValueError,KeyError,IndexError,TypeError,urllib.error.URLError,OSError):
         return None,"调用失败；保留规则初筛"
 
@@ -305,8 +337,8 @@ def main():
     if p.candidate and state == "failed":
         diagnosis=classify(log,[step for _,steps in failed for step in steps])
         ai,llm_status=llm_triage(diagnosis,failed,detail)
-        if ai:
-            p.body += "\n\n**LLM 辅助初筛（推断）**\n\n" + "\n\n".join(md(ai[k],220) for k in ("summary","next_check","uncertainty"))
+        # In preview mode never expose provider-generated prose in a workflow summary.
+        # The eventual private email transport will consume the structured result directly.
     # Phase 1 is always no-send: retain the public status and preview only.
     # The provider, delivery transport and durable receipt ledger are separate
     # activation steps and must not be enabled by repository log content.
