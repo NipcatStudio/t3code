@@ -638,6 +638,10 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
           sparse-checkout: scripts
+      - name: Test notification preview without network or email
+        run: |
+          node --test scripts/release/ci-notify-state.test.mjs
+          python3 scripts/test-ci-notify.py
       - name: Verify exact-tag release outcome
         env:
           CI_NOTIFY_TAG: ${{ needs.prepare.outputs.tag }}
