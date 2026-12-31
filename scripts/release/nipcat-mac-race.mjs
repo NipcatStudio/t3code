@@ -595,6 +595,24 @@ export async function readRelease(client, tag, _retryOn404 = true) {
   };
 }
 
+/** Read-only notification snapshot. Never finalizes or changes release assets. */
+export async function readNotificationSnapshot({ tag, token, client: providedClient, request }) {
+  const names = macAssetNames(tag);
+  const client = providedClient ?? makeApi(PUBLIC_REPO, token, request);
+  const release = await readRelease(client, tag);
+  const winNames = [names.winExe, names.winExe + ".blockmap", "latest.yml"];
+  const winReady = winNames.every((name) => {
+    const matches = release.assets.filter((asset) => asset.name === name);
+    return matches.length === 1 && isUploaded(matches[0]) && hasValidDigest(matches[0]);
+  });
+  return {
+    winReady,
+    macReady: release.assetsReady,
+    finalized: release.sumsConverged && release.notesReady && !release.hasInvalidLatestMac,
+    complete: winReady && release.ready,
+  };
+}
+
 async function deleteAssetIgnoring404(client, assetId) {
   try {
     await client(`releases/assets/${assetId}`, "DELETE");

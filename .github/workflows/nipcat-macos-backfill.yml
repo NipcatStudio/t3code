@@ -266,3 +266,55 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUEST_ID: ${{ inputs.request_id || github.run_id }}
+
+  ci-notification-preview:
+    name: 中文发版通知预览（不发邮件）
+    needs: [verify-and-route, build-macos, upload-macos, reconcile-cloud]
+    if: >-
+      always() && !cancelled() &&
+      github.repository == 'NipcatStudio/t3code' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Test notification preview without network or email
+        run: |
+          node --test scripts/release/ci-notify-state.test.mjs
+          python3 scripts/test-ci-notify.py
+      - name: Verify exact-tag release outcome
+        env:
+          CI_NOTIFY_TAG: ${{ inputs.tag }}
+          CI_NOTIFY_GH_TOKEN: ${{ github.token }}
+          NOTIFY_FLOW: backfill
+          NOTIFY_ROUTE_RESULT: ${{ needs.verify-and-route.result }}
+          NOTIFY_ROUTE: ${{ needs.verify-and-route.outputs.route }}
+          NOTIFY_SKIP: ${{ needs.verify-and-route.outputs.skip }}
+          NOTIFY_MAC_RESULT: ${{ needs.build-macos.result }}
+          NOTIFY_UPLOAD_RESULT: ${{ needs.upload-macos.result }}
+          NOTIFY_RECONCILE_RESULT: ${{ needs.reconcile-cloud.result }}
+          NOTIFY_CLOUD_ATTEMPT: ${{ inputs.cloud_attempt }}
+        run: node scripts/release/ci-notify-state.mjs
+      - name: Render Chinese notification preview
+        env:
+          CI_NOTIFY_PRODUCT: T3 Code
+          CI_NOTIFY_KIND: release
+          CI_NOTIFY_TAG: ${{ inputs.tag }}
+          CI_NOTIFY_GH_TOKEN: ${{ github.token }}
+          # Keep live inference disabled until the private sender is verified.
+          CI_NOTIFY_LLM_ENABLED: ${{ vars.CI_NOTIFY_LLM_ENABLED == 'true' && 'true' || 'false' }}
+          CI_NOTIFY_LLM_API_STYLE: responses
+          CI_NOTIFY_LLM_ENDPOINT: ${{ vars.CI_NOTIFY_LLM_ENABLED == 'true' && secrets.CI_NOTIFY_LLM_ENDPOINT || '' }}
+          CI_NOTIFY_LLM_MODEL: ${{ vars.CI_NOTIFY_LLM_ENABLED == 'true' && secrets.CI_NOTIFY_LLM_MODEL || '' }}
+          CI_NOTIFY_LLM_API_KEY: ${{ vars.CI_NOTIFY_LLM_ENABLED == 'true' && secrets.CI_NOTIFY_LLM_API_KEY || '' }}
+          CI_NOTIFY_SOURCE_RUN_ID: ${{ github.run_id }}
+          CI_NOTIFY_EXPECTED_REPOSITORY: ${{ github.repository }}
+        run: python3 scripts/ci-notify.py
