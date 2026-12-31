@@ -53,4 +53,42 @@ class NotifierTests(unittest.TestCase):
     def test_llm_invalid_config(self):
         with mock.patch.dict("os.environ",{"CI_NOTIFY_LLM_ENABLED":"true","CI_NOTIFY_LLM_ENDPOINT":"http://invalid","CI_NOTIFY_LLM_MODEL":"test","CI_NOTIFY_LLM_API_KEY":"dummy"}):
             self.assertIsNone(m["llm_triage"]({},[],"")[0])
+    def test_distinct_same_step_failures(self):
+        args=dict(product="KB",kind="verify",state="failed",repo="NipcatStudio/nipcat-kb",failed=[("verify",["Run unit tests"])])
+        a=P(**args,log="FAIL: test_manifest_expected_sha\nAssertionError: revision mismatch")
+        b=P(**args,log="FAIL: test_internal_index\nAssertionError: missing item")
+        self.assertNotEqual(a.fingerprint,b.fingerprint)
+        self.assertEqual(a.dedupe_scope,"incident")
+    def test_distinct_job_identity(self):
+        args=dict(product="KB",kind="verify",state="failed",repo="NipcatStudio/nipcat-kb",log="AssertionError: revision mismatch")
+        a=P(**args,failed=[("verify-one",["test"])])
+        b=P(**args,failed=[("verify-two",["test"])])
+        self.assertNotEqual(a.fingerprint,b.fingerprint)
+    def test_normalized_retry(self):
+        args=dict(product="KB",kind="verify",state="failed",repo="NipcatStudio/nipcat-kb",failed=[("verify",["test"])])
+        a=P(**args,run_id="1",log="2026-12-30T02:42:00Z AssertionError: revision mismatch run_id=123 50ms")
+        b=P(**args,run_id="2",log="2026-12-30T02:43:00Z AssertionError: revision mismatch run_id=456 20ms")
+        self.assertEqual(a.fingerprint,b.fingerprint)
+    def test_incident_policy_recurs_after_recovery(self):
+        cand=P("KB","verify","failed",repo="NipcatStudio/nipcat-kb",failed=[("verify",["test"])],log="AssertionError: revision mismatch")
+        f=m["notification_eligible"]
+        history=[{"episode_key":cand.episode_key,"status":"sent","fingerprint":cand.fingerprint,"at":10}]
+        self.assertFalse(f(cand,history,20))
+        other=P("KB","verify","failed",repo="NipcatStudio/nipcat-kb",failed=[("verify",["test"])],log="AssertionError: invalid records")
+        self.assertTrue(f(other,history,20))
+        green=P("KB","verify","complete",repo="NipcatStudio/nipcat-kb")
+        self.assertFalse(f(green,history,25))
+        history.append({"episode_key":green.episode_key,"status":"recovered","at":30})
+        self.assertTrue(f(cand,history,40))
+    def test_unknown_temporary_suppression(self):
+        cand=P("KB","verify","failed",repo="NipcatStudio/nipcat-kb",failed=[("verify",["test"])],logs_unavailable=True)
+        h=[{"episode_key":cand.episode_key,"status":"sent","fingerprint":cand.fingerprint,"at":10}]
+        self.assertEqual(cand.dedupe_scope,"unknown-cooldown")
+        self.assertFalse(m["notification_eligible"](cand,h,30))
+        self.assertTrue(m["notification_eligible"](cand,h,1811))
+    def test_release_retry_policy(self):
+        orig=P("Orca","release","complete",tag="v1",repo="NipcatStudio/orca",release=([],[]))
+        backfill=P("Orca","release","complete",tag="v1",repo="NipcatStudio/orca",run_id="99",release=([],[]))
+        h=[{"episode_key":orig.episode_key,"status":"sent","fingerprint":orig.fingerprint,"at":10}]
+        self.assertFalse(m["notification_eligible"](backfill,h,1000000))
 if __name__ == "__main__": unittest.main()
